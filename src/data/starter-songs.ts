@@ -15,6 +15,7 @@ import {
 import { getStrumPattern } from './strum-patterns';
 import { deriveBeatSyncedLyrics, deriveTabEventsFromSong } from './tab-utils';
 import { FINGERSTYLE_SONGS } from './fingerstyle-songs';
+import { MUSICSCORE_SONGS } from './musicscore-songs';
 
 interface SectionBlueprint {
   readonly id: string;
@@ -722,4 +723,5 @@ const BLUEPRINTS: readonly SongBlueprint[] = [
 export const STARTER_SONGS: UkuSong[] = [
   ...BLUEPRINTS.map(buildSongFromBlueprint),
   ...FINGERSTYLE_SONGS,
+  ...MUSICSCORE_SONGS,
 ];
