@@ -1,0 +1,216 @@
+/**
+ * Local persistence layer backed by IndexedDB (`idb`) with transparent
+ * in-memory fallback for environments without IndexedDB (e.g. jsdom tests).
+ */
+
+import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
+import type {
+  CalibrationResult,
+  MicConfig,
+  PracticeSessionRecord,
+  UkuSong,
+} from '../contracts';
+
+interface UkuPracticeDBSchema extends DBSchema {
+  sessions: {
+    key: string;
+    value: PracticeSessionRecord;
+    indexes: {
+      'by-song': string;
+      'by-date': string;
+    };
+  };
+  songs: {
+    key: string;
+    value: UkuSong;
+  };
+  settings: {
+    key: string;
+    value: unknown;
+  };
+}
+
+const DB_NAME = 'ukuplay-practice-db';
+const DB_VERSION = 1;
+
+// In-memory fallback store
+const memSessions = new Map<string, PracticeSessionRecord>();
+const memSongs = new Map<string, UkuSong>();
+const memSettings = new Map<string, unknown>();
+
+let dbPromise: Promise<IDBPDatabase<UkuPracticeDBSchema> | null> | null = null;
+
+async function getDb(): Promise<IDBPDatabase<UkuPracticeDBSchema> | null> {
+  if (typeof indexedDB === 'undefined') {
+    return null;
+  }
+  if (!dbPromise) {
+    dbPromise = openDB<UkuPracticeDBSchema>(DB_NAME, DB_VERSION, {
+      upgrade(db) {
+        if (!db.objectStoreNames.contains('sessions')) {
+          const store = db.createObjectStore('sessions', { keyPath: 'id' });
+          store.createIndex('by-song', 'songId');
+          store.createIndex('by-date', 'completedAt');
+        }
+        if (!db.objectStoreNames.contains('songs')) {
+          db.createObjectStore('songs', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('settings')) {
+          db.createObjectStore('settings');
+        }
+      },
+    }).catch(() => null);
+  }
+  return dbPromise;
+}
+
+export async function savePracticeSession(
+  record: PracticeSessionRecord
+): Promise<void> {
+  const db = await getDb();
+  if (!db) {
+    memSessions.set(record.id, record);
+    return;
+  }
+  await db.put('sessions', record);
+}
+
+export async function getPracticeSessions(
+  songId?: string
+): Promise<PracticeSessionRecord[]> {
+  const db = await getDb();
+  let list: PracticeSessionRecord[];
+  if (!db) {
+    list = Array.from(memSessions.values());
+    if (songId) {
+      list = list.filter((s) => s.songId === songId);
+    }
+  } else if (songId) {
+    list = await db.getAllFromIndex('sessions', 'by-song', songId);
+  } else {
+    list = await db.getAll('sessions');
+  }
+  return list.sort((a, b) => b.completedAt.localeCompare(a.completedAt));
+}
+
+export interface SongMasterySummary {
+  readonly songId: string;
+  readonly songTitle: string;
+  readonly bestScore: number;
+  readonly latestScore: number;
+  readonly attempts: number;
+  readonly totalDurationSec: number;
+  readonly lastPlayedAt: string;
+}
+
+export async function getSongMasteryMap(): Promise<Record<string, SongMasterySummary>> {
+  const sessions = await getPracticeSessions();
+  const map: Record<string, SongMasterySummary> = {};
+
+  for (const s of sessions) {
+    const existing = map[s.songId];
+    if (!existing) {
+      map[s.songId] = {
+        songId: s.songId,
+        songTitle: s.songTitle,
+        bestScore: s.overallScore,
+        latestScore: s.overallScore,
+        attempts: 1,
+        totalDurationSec: s.durationSec,
+        lastPlayedAt: s.completedAt,
+      };
+    } else {
+      map[s.songId] = {
+        songId: existing.songId,
+        songTitle: existing.songTitle,
+        bestScore: Math.max(existing.bestScore, s.overallScore),
+        latestScore: existing.latestScore, // sessions sorted newest first
+        attempts: existing.attempts + 1,
+        totalDurationSec: existing.totalDurationSec + s.durationSec,
+        lastPlayedAt: existing.lastPlayedAt,
+      };
+    }
+  }
+
+  return map;
+}
+
+export async function saveCustomSong(song: UkuSong): Promise<void> {
+  const db = await getDb();
+  if (!db) {
+    memSongs.set(song.id, song);
+    return;
+  }
+  await db.put('songs', song);
+}
+
+export async function getCustomSongs(): Promise<UkuSong[]> {
+  const db = await getDb();
+  if (!db) {
+    return Array.from(memSongs.values());
+  }
+  return db.getAll('songs');
+}
+
+export async function deleteCustomSong(songId: string): Promise<void> {
+  const db = await getDb();
+  if (!db) {
+    memSongs.delete(songId);
+    return;
+  }
+  await db.delete('songs', songId);
+}
+
+export async function saveCalibrationResult(
+  result: CalibrationResult
+): Promise<void> {
+  const db = await getDb();
+  if (!db) {
+    memSettings.set('calibrationResult', result);
+    memSettings.set('calibrationOffsetMs', result.offsetMs);
+    return;
+  }
+  const tx = db.transaction('settings', 'readwrite');
+  await Promise.all([
+    tx.store.put(result, 'calibrationResult'),
+    tx.store.put(result.offsetMs, 'calibrationOffsetMs'),
+    tx.done,
+  ]);
+}
+
+export async function getCalibrationResult(): Promise<CalibrationResult | null> {
+  const db = await getDb();
+  if (!db) {
+    return (memSettings.get('calibrationResult') as CalibrationResult | undefined) ?? null;
+  }
+  const val = await db.get('settings', 'calibrationResult');
+  return (val as CalibrationResult | undefined) ?? null;
+}
+
+export async function getCalibrationOffsetMs(): Promise<number> {
+  const db = await getDb();
+  if (!db) {
+    const val = memSettings.get('calibrationOffsetMs');
+    return typeof val === 'number' ? val : 0;
+  }
+  const val = await db.get('settings', 'calibrationOffsetMs');
+  return typeof val === 'number' ? val : 0;
+}
+
+export async function saveMicConfig(config: Partial<MicConfig>): Promise<void> {
+  const db = await getDb();
+  if (!db) {
+    memSettings.set('micConfig', config);
+    return;
+  }
+  await db.put('settings', config, 'micConfig');
+}
+
+export async function getSavedMicConfig(): Promise<Partial<MicConfig> | null> {
+  const db = await getDb();
+  if (!db) {
+    return (memSettings.get('micConfig') as Partial<MicConfig> | undefined) ?? null;
+  }
+  const val = await db.get('settings', 'micConfig');
+  return (val as Partial<MicConfig> | undefined) ?? null;
+}
