@@ -5,6 +5,21 @@
 
 export type TuningMode = 'high-g' | 'low-g';
 
+export type PlayStyle = 'strum' | 'fingerstyle';
+
+export type DisplayStyle = 'chord-cards' | 'tab';
+
+export type TabTechnique =
+  | 'pluck'
+  | 'strum_down'
+  | 'strum_up'
+  | 'chuck'
+  | 'hammer'
+  | 'pull'
+  | 'slide';
+
+export type RightHandFinger = 'p' | 'i' | 'm' | 'a';
+
 export type DifficultyLevel = 'beginner' | 'intermediate' | 'advanced';
 
 export interface TimeSignature {
@@ -83,6 +98,44 @@ export interface ChordEvent {
   readonly lyric?: string;
 }
 
+export interface LyricBeatEvent {
+  readonly id: string;
+  readonly sectionId: string;
+  readonly bar: number;
+  /** 1-based beat position within bar (may be fractional, e.g. 1, 1.5, 2). */
+  readonly beat: number;
+  readonly timeSec: number;
+  readonly durationBeats: number;
+  readonly durationSec: number;
+  readonly text: string;
+  readonly chordEventId?: string;
+}
+
+export interface TabNote {
+  /** 0 = G (4th), 1 = C (3rd), 2 = E (2nd), 3 = A (1st). */
+  readonly stringIndex: 0 | 1 | 2 | 3;
+  /** 0 = open string, >0 = fret, -1 = muted/chuck (×). */
+  readonly fret: number;
+  /** MIDI pitch (0 if muted/chuck). */
+  readonly midi: number;
+  readonly finger?: RightHandFinger;
+}
+
+export interface TabEvent {
+  readonly id: string;
+  readonly sectionId: string;
+  readonly bar: number;
+  /** 1-based beat position within bar (may be fractional). */
+  readonly beat: number;
+  readonly timeSec: number;
+  readonly durationBeats: number;
+  readonly durationSec: number;
+  readonly notes: readonly TabNote[];
+  readonly technique?: TabTechnique;
+  readonly chordSymbol?: string;
+  readonly scorable?: boolean;
+}
+
 export interface RefNoteEvent {
   readonly timeSec: number;
   readonly durationSec: number;
@@ -103,6 +156,7 @@ export interface SongMeta {
   readonly timeSignature: TimeSignature;
   readonly durationSec: number;
   readonly difficulty: DifficultyLevel;
+  readonly playStyle?: PlayStyle;
   readonly tags?: readonly string[];
   readonly source: 'builtin' | 'chordpro' | 'custom';
 }
@@ -124,6 +178,8 @@ export interface UkuSong {
   readonly sections: readonly SongSection[];
   readonly beatGrid: readonly BeatPoint[];
   readonly chords: readonly ChordEvent[];
+  readonly lyrics?: readonly LyricBeatEvent[];
+  readonly tabEvents?: readonly TabEvent[];
   readonly tracks: SongTracks;
 }
 

@@ -17,6 +17,11 @@ function scoreLocalSong(song: UkuSong, tokens: readonly string[]): number {
   const artist = song.meta.artist.toLowerCase();
   const key = song.meta.key.toLowerCase();
   const tags = (song.meta.tags ?? []).join(' ').toLowerCase();
+  const playStyle = song.meta.playStyle ?? 'strum';
+  const styleKeywords =
+    playStyle === 'fingerstyle'
+      ? ['指弹', 'fingerstyle']
+      : ['弹唱', 'strum'];
 
   let score = 0;
   for (const tok of tokens) {
@@ -25,6 +30,8 @@ function scoreLocalSong(song: UkuSong, tokens: readonly string[]): number {
     } else if (artist.includes(tok)) {
       score += 4;
     } else if (tags.includes(tok)) {
+      score += 3;
+    } else if (styleKeywords.some((kw) => kw.includes(tok) || tok.includes(kw))) {
       score += 3;
     } else if (key === tok) {
       score += 2;

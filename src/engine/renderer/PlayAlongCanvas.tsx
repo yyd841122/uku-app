@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import type { EventJudgement, LoopRange, UkuSong } from '../../contracts';
+import type { DisplayStyle, EventJudgement, LoopRange, UkuSong } from '../../contracts';
 import { renderHighwayFrame, xToSongTimeSec } from './highway-renderer';
+import { renderTabFrame } from './tab-renderer';
 
 export interface PlayAlongCanvasProps {
   readonly song: UkuSong | null;
@@ -8,6 +9,8 @@ export interface PlayAlongCanvasProps {
   readonly isPlaying: boolean;
   readonly loopRange: LoopRange | null;
   readonly judgements: Readonly<Record<string, EventJudgement>>;
+  readonly displayStyle?: DisplayStyle;
+  readonly waitingTabEventId?: string | null;
   readonly onSeek?: (timeSec: number) => void;
   readonly className?: string;
 }
@@ -23,6 +26,8 @@ export function PlayAlongCanvas({
   isPlaying,
   loopRange,
   judgements,
+  displayStyle = 'chord-cards',
+  waitingTabEventId = null,
   onSeek,
   className,
 }: PlayAlongCanvasProps) {
@@ -37,9 +42,19 @@ export function PlayAlongCanvas({
     getCurrentTimeSec,
     loopRange,
     judgements,
+    displayStyle,
+    waitingTabEventId,
     size,
   });
-  propsRef.current = { song, getCurrentTimeSec, loopRange, judgements, size };
+  propsRef.current = {
+    song,
+    getCurrentTimeSec,
+    loopRange,
+    judgements,
+    displayStyle,
+    waitingTabEventId,
+    size,
+  };
 
   // Observe container resize
   useEffect(() => {
@@ -74,8 +89,15 @@ export function PlayAlongCanvas({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const { song: s, getCurrentTimeSec: getTime, loopRange: lr, judgements: j, size: sz } =
-      propsRef.current;
+    const {
+      song: s,
+      getCurrentTimeSec: getTime,
+      loopRange: lr,
+      judgements: j,
+      displayStyle: style,
+      waitingTabEventId: waitingId,
+      size: sz,
+    } = propsRef.current;
 
     const dpr =
       typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
@@ -87,14 +109,27 @@ export function PlayAlongCanvas({
     }
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    renderHighwayFrame(ctx, {
-      song: s,
-      currentTimeSec: overrideTimeSec ?? getTime(),
-      width: sz.width,
-      height: sz.height,
-      loopRange: lr,
-      judgements: j,
-    });
+    const currentTimeSec = overrideTimeSec ?? getTime();
+    if (style === 'tab') {
+      renderTabFrame(ctx, {
+        song: s,
+        currentTimeSec,
+        width: sz.width,
+        height: sz.height,
+        loopRange: lr,
+        judgements: j,
+        waitingTabEventId: waitingId,
+      });
+    } else {
+      renderHighwayFrame(ctx, {
+        song: s,
+        currentTimeSec,
+        width: sz.width,
+        height: sz.height,
+        loopRange: lr,
+        judgements: j,
+      });
+    }
   };
 
   // 60fps rAF loop strictly while playing
@@ -115,7 +150,16 @@ export function PlayAlongCanvas({
     if (!isPlaying) {
       drawFrame();
     }
-  }, [isPlaying, song, loopRange, judgements, size, getCurrentTimeSec]);
+  }, [
+    isPlaying,
+    song,
+    loopRange,
+    judgements,
+    displayStyle,
+    waitingTabEventId,
+    size,
+    getCurrentTimeSec,
+  ]);
 
   const seekAtClientX = (clientX: number) => {
     if (!onSeek || !song || !canvasRef.current) return;
@@ -152,6 +196,7 @@ export function PlayAlongCanvas({
     <div
       ref={containerRef}
       data-testid="play-along-canvas-container"
+      data-display-style={displayStyle}
       className={
         className ??
         'relative h-64 w-full overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 shadow-inner'

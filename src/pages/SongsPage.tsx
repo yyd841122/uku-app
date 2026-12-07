@@ -52,6 +52,7 @@ export function SongsPage({
   onDeleteCustomSong,
 }: SongsPageProps) {
   const [query, setQuery] = useState('');
+  const [styleFilter, setStyleFilter] = useState<'all' | 'strum' | 'fingerstyle'>('all');
   const [results, setResults] = useState<SongSearchResult[]>([]);
   const [showImporter, setShowImporter] = useState(false);
 
@@ -132,6 +133,15 @@ export function SongsPage({
     setShowImporter(true);
   };
 
+  const filteredResults = results.filter((item) => {
+    if (styleFilter === 'all') return true;
+    const itemStyle = item.song?.meta.playStyle ?? 'strum';
+    if (styleFilter === 'fingerstyle') {
+      return Boolean(item.song) && itemStyle === 'fingerstyle';
+    }
+    return itemStyle === 'strum';
+  });
+
   return (
     <div className="space-y-6">
       {/* Top Hero & Search */}
@@ -165,6 +175,40 @@ export function SongsPage({
             aria-label="搜索曲库"
             className="w-full rounded-xl border border-slate-700/80 bg-slate-950/70 py-2.5 pl-10 pr-4 text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
           />
+        </div>
+
+        {/* Category Filter Pills */}
+        <div
+          className="mt-3 flex flex-wrap items-center gap-2"
+          role="group"
+          aria-label="曲目风格筛选"
+        >
+          {(
+            [
+              { id: 'all', label: '全部' },
+              { id: 'strum', label: '和弦弹唱' },
+              { id: 'fingerstyle', label: '指弹练习' },
+            ] as const
+          ).map((tab) => {
+            const active = styleFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setStyleFilter(tab.id)}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+                  active
+                    ? tab.id === 'fingerstyle'
+                      ? 'bg-violet-500 text-white shadow-sm shadow-violet-500/30'
+                      : 'bg-amber-500 text-slate-950 shadow-sm shadow-amber-500/30'
+                    : 'border border-slate-700/80 bg-slate-950/60 text-slate-300 hover:border-slate-600 hover:text-slate-100'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -230,6 +274,13 @@ export function SongsPage({
             placeholder="粘贴 ChordPro（例如 [C]一闪一闪[F]亮晶[C]晶）或带和弦的歌词..."
             className="mt-3 w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
           />
+          <p className="mt-1.5 text-xs text-slate-400">
+            提示：可用 <code className="rounded bg-slate-800 px-1 py-0.5 text-amber-300">|</code> 手动标注歌词节拍对齐，例如{' '}
+            <code className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-200">
+              [C]一闪|一闪|亮晶|晶
+            </code>
+            ，留空则自动按拍切分。
+          </p>
 
           {importError && (
             <p className="mt-2 text-xs font-medium text-rose-400">{importError}</p>
@@ -257,16 +308,16 @@ export function SongsPage({
       )}
 
       {/* Song Grid */}
-      {results.length === 0 ? (
+      {filteredResults.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-10 text-center">
           <Music className="mx-auto h-10 w-10 text-slate-600" />
           <p className="mt-3 text-sm text-slate-400">
-            没有找到匹配的曲目，试试上方「粘贴 ChordPro 一键成谱」导入你喜欢的歌！
+            没有找到匹配的曲目，试试切换分类或使用上方「粘贴 ChordPro 一键成谱」！
           </p>
         </div>
       ) : (
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {results.map((item) => {
+          {filteredResults.map((item) => {
             const song = item.song;
             if (!song) {
               // Remote metadata search result (no local UkuSong yet)
@@ -335,6 +386,7 @@ export function SongsPage({
             const mastery = masteryMap[song.id];
             const diff = DIFFICULTY_LABEL[song.meta.difficulty] ?? DIFFICULTY_LABEL.beginner;
             const isCustom = song.meta.source !== 'builtin';
+            const isFingerstyle = song.meta.playStyle === 'fingerstyle';
 
             return (
               <div
@@ -349,11 +401,22 @@ export function SongsPage({
                       </h3>
                       <p className="truncate text-xs text-slate-400">{song.meta.artist}</p>
                     </div>
-                    <span
-                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${diff.badge}`}
-                    >
-                      {diff.label}
-                    </span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                          isFingerstyle
+                            ? 'border-violet-500/40 bg-violet-500/20 text-violet-300'
+                            : 'border-amber-500/30 bg-amber-500/15 text-amber-300'
+                        }`}
+                      >
+                        {isFingerstyle ? '指弹' : '弹唱'}
+                      </span>
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${diff.badge}`}
+                      >
+                        {diff.label}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-slate-300">

@@ -6,6 +6,7 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type {
   CalibrationResult,
+  DisplayStyle,
   MicConfig,
   PracticeSessionRecord,
   UkuSong,
@@ -213,4 +214,23 @@ export async function getSavedMicConfig(): Promise<Partial<MicConfig> | null> {
   }
   const val = await db.get('settings', 'micConfig');
   return (val as Partial<MicConfig> | undefined) ?? null;
+}
+
+export async function saveDisplayStyle(style: DisplayStyle): Promise<void> {
+  const db = await getDb();
+  if (!db) {
+    memSettings.set('displayStyle', style);
+    return;
+  }
+  await db.put('settings', style, 'displayStyle');
+}
+
+export async function getSavedDisplayStyle(): Promise<DisplayStyle | null> {
+  const db = await getDb();
+  if (!db) {
+    const val = memSettings.get('displayStyle');
+    return val === 'chord-cards' || val === 'tab' ? val : null;
+  }
+  const val = await db.get('settings', 'displayStyle');
+  return val === 'chord-cards' || val === 'tab' ? val : null;
 }

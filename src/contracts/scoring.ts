@@ -3,9 +3,12 @@
  */
 
 import type { LoopRange } from './audio';
-import type { AudioCaptureMode } from './recognition';
-import type { ChordEvent, UkuSong } from './song';
-import type { ChordDetectionEvent } from './recognition';
+import type {
+  AudioCaptureMode,
+  ChordDetectionEvent,
+  NoteDetectionEvent,
+} from './recognition';
+import type { ChordEvent, TabEvent, UkuSong } from './song';
 
 export type JudgementGrade =
   | 'perfect'
@@ -13,10 +16,12 @@ export type JudgementGrade =
   | 'early'
   | 'late'
   | 'wrong_chord'
+  | 'wrong_note'
   | 'miss';
 
 export interface EventJudgement {
   readonly chordEventId: string;
+  readonly tabEventId?: string;
   readonly sectionId: string;
   readonly expectedSymbol: string;
   readonly detectedSymbol: string | null;
@@ -116,6 +121,8 @@ export interface IScoringEngine {
     chordEvent: ChordEvent
   ): EventJudgement;
   markMissed(chordEvent: ChordEvent): EventJudgement;
+  recordNoteDetection(event: NoteDetectionEvent, tabEvent: TabEvent): EventJudgement;
+  markTabEventMissed(tabEvent: TabEvent): EventJudgement;
   getJudgements(): readonly EventJudgement[];
   getJudgementMap(): Readonly<Record<string, EventJudgement>>;
   computeReport(song: UkuSong): WeakSpotReport;

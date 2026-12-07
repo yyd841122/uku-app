@@ -2,12 +2,15 @@ import type {
   EventJudgement,
   JudgementGrade,
   LoopRange,
+  LyricBeatEvent,
   StrumDirection,
   UkuSong,
 } from '../../contracts';
 import { getChordVoicing, getChordVoicingById } from '../../data/chords-db';
 import { getStrumPattern } from '../../data/strum-patterns';
+import { getSongLyrics } from '../../data/tab-utils';
 import { drawMiniChordDiagram } from './chord-diagram-draw';
+import { renderBeatSyncedLyricLane } from './lyric-lane-draw';
 
 export const PLAYHEAD_RATIO = 0.22;
 export const WINDOW_PAST_SEC = 2.0;
@@ -23,13 +26,13 @@ export interface HighwayRenderInput {
   readonly judgements: Readonly<Record<string, EventJudgement>>;
 }
 
-interface GradePalette {
+export interface GradePalette {
   readonly fill: string;
   readonly border: string;
   readonly badge: string;
 }
 
-const GRADE_COLORS: Record<JudgementGrade, GradePalette> = {
+export const GRADE_COLORS: Record<JudgementGrade, GradePalette> = {
   perfect: {
     fill: 'rgba(16, 185, 129, 0.26)',
     border: '#10b981',
@@ -55,6 +58,11 @@ const GRADE_COLORS: Record<JudgementGrade, GradePalette> = {
     border: '#f43f5e',
     badge: '#fb7185',
   },
+  wrong_note: {
+    fill: 'rgba(244, 63, 94, 0.26)',
+    border: '#f43f5e',
+    badge: '#fb7185',
+  },
   miss: {
     fill: 'rgba(244, 63, 94, 0.18)',
     border: '#e11d48',
@@ -69,7 +77,7 @@ function strumArrowGlyph(direction: StrumDirection): string {
   return '';
 }
 
-function drawRoundedRect(
+export function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
@@ -309,18 +317,38 @@ export function renderHighwayFrame(
         );
       }
     }
-
-    // Synchronized scrolling lyric
-    if (ev.lyric) {
-      ctx.fillStyle = isActive ? '#f8fafc' : '#94a3b8';
-      ctx.font = isActive
-        ? '600 14px ui-sans-serif, system-ui, sans-serif'
-        : '400 13px ui-sans-serif, system-ui, sans-serif';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(ev.lyric, x + 8, lyricLaneY + lyricBandH / 2);
-    }
   }
+
+  // 5b. Beat-synced lyric lane (with resilient fallback for V1 songs lacking derived lyrics)
+  let lyrics = getSongLyrics(song);
+  if (lyrics.length === 0) {
+    const fallbackLyrics: LyricBeatEvent[] = [];
+    for (const ev of song.chords) {
+      if (!ev.lyric) continue;
+      fallbackLyrics.push({
+        id: `fallback-lyric-${ev.id}`,
+        sectionId: ev.sectionId,
+        bar: ev.bar,
+        beat: ev.beat,
+        timeSec: ev.timeSec,
+        durationBeats: ev.durationBeats,
+        durationSec: ev.durationSec,
+        text: ev.lyric,
+        chordEventId: ev.id,
+      });
+    }
+    lyrics = fallbackLyrics;
+  }
+
+  renderBeatSyncedLyricLane(ctx, {
+    lyrics,
+    currentTimeSec,
+    width,
+    laneY: lyricLaneY,
+    laneH: lyricBandH,
+    windowStart,
+    windowEnd,
+  });
 
   // 6. Fixed Playhead Cursor (x = 22%) with soft glow
   const glow = ctx.createLinearGradient(playheadX - 18, 0, playheadX + 18, 0);

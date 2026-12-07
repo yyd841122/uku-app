@@ -3,6 +3,7 @@ import {
   DEFAULT_MIXER_STATE,
   type InstrumentId,
   type MixerState,
+  type TabEvent,
   type UkuleleVoicing,
 } from '../../contracts';
 import { voicingToMidiNotes } from '../../data/chords-db';
@@ -158,21 +159,23 @@ export class MultiBusSynthEngine {
   }
 
   /**
-   * Bus 1: Ukulele reference pluck note.
+   * Bus 1: Ukulele reference pluck note (nylon-string filtered envelope).
    */
   scheduleUkuleleNote(
     midi: number,
     whenCtxSec: number,
     durationSec: number,
-    velocity = 0.7
+    velocity = 0.7,
+    stringIndex?: 0 | 1 | 2 | 3
   ): void {
     if (!this.mixer.originalEnabled) return;
     this.playFallbackPluck(
       midi,
       whenCtxSec,
-      Math.max(0.08, Math.min(0.8, durationSec)),
+      Math.max(0.08, Math.min(0.95, durationSec)),
       velocity * 0.42,
-      this.originalGain
+      this.originalGain,
+      stringIndex
     );
   }
 
@@ -270,6 +273,45 @@ export class MultiBusSynthEngine {
     });
   }
 
+  /**
+   * Direct single-note plucked ukulele preview (for fingerstyle practice).
+   */
+  playNotePreview(midi: number, stringIndex?: 0 | 1 | 2 | 3): void {
+    if (midi <= 0) return;
+    this.playFallbackPluck(
+      midi,
+      this.ctx.currentTime,
+      0.72,
+      0.42,
+      this.masterGain,
+      stringIndex
+    );
+  }
+
+  /**
+   * Direct tab event preview (single pluck, dyad, or strum).
+   */
+  playTabEventPreview(event: TabEvent): void {
+    const now = this.ctx.currentTime;
+    const playable = event.notes.filter((n) => n.fret >= 0 && n.midi > 0);
+    const ordered =
+      event.technique === 'strum_up' ? [...playable].reverse() : playable;
+    ordered.forEach((note, idx) => {
+      const offset =
+        event.technique === 'strum_down' || event.technique === 'strum_up'
+          ? idx * 0.024
+          : 0;
+      this.playFallbackPluck(
+        note.midi,
+        now + offset,
+        0.72,
+        0.38,
+        this.masterGain,
+        note.stringIndex
+      );
+    });
+  }
+
   private triggerClickInternal(
     whenCtxSec: number,
     accent: boolean,
@@ -298,10 +340,21 @@ export class MultiBusSynthEngine {
     whenCtxSec: number,
     durationSec: number,
     peakGain: number,
-    destination: AudioNode
+    destination: AudioNode,
+    stringIndex?: 0 | 1 | 2 | 3
   ): void {
     const start = Math.max(this.ctx.currentTime, whenCtxSec);
     const freq = midiToHz(midi);
+
+    // Subtle per-string brightness scaling (C warmest -> A brightest)
+    const stringBrightnessHz: Readonly<Record<0 | 1 | 2 | 3, number>> = {
+      0: 2550, // G4 (re-entrant high-G)
+      1: 1950, // C4 (warmest)
+      2: 2350, // E4
+      3: 2950, // A4 (brightest)
+    };
+    const initialCutoff =
+      stringIndex !== undefined ? stringBrightnessHz[stringIndex] : 2400;
 
     const osc = this.ctx.createOscillator();
     const harmonic = this.ctx.createOscillator();
@@ -314,16 +367,35 @@ export class MultiBusSynthEngine {
     harmonic.frequency.setValueAtTime(freq * 2, start);
 
     const harmGain = this.ctx.createGain();
-    harmGain.gain.value = 0.25;
+    harmGain.gain.value = stringIndex === 3 ? 0.3 : stringIndex === 1 ? 0.2 : 0.25;
 
     env.gain.setValueAtTime(0.0001, start);
-    env.gain.linearRampToValueAtTime(Math.max(0.001, peakGain), start + 0.006);
+    env.gain.linearRampToValueAtTime(Math.max(0.001, peakGain), start + 0.005);
     env.gain.exponentialRampToValueAtTime(0.0001, start + durationSec);
 
     osc.connect(env);
     harmonic.connect(harmGain);
     harmGain.connect(env);
-    env.connect(destination);
+
+    // Nylon-string low-pass filter sweep (warm decay)
+    if (typeof this.ctx.createBiquadFilter === 'function') {
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      if (filter.Q) {
+        filter.Q.value = 0.8;
+      }
+      filter.frequency.setValueAtTime(initialCutoff, start);
+      if (typeof filter.frequency.exponentialRampToValueAtTime === 'function') {
+        filter.frequency.exponentialRampToValueAtTime(
+          Math.max(520, initialCutoff * 0.32),
+          start + durationSec
+        );
+      }
+      env.connect(filter);
+      filter.connect(destination);
+    } else {
+      env.connect(destination);
+    }
 
     osc.start(start);
     harmonic.start(start);

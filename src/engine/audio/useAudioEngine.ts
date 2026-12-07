@@ -5,6 +5,7 @@ import {
   type LoopRange,
   type MixerState,
   type PlaybackState,
+  type TabEvent,
   type UkuSong,
   type UkuleleVoicing,
 } from '../../contracts';
@@ -104,14 +105,26 @@ export function useAudioEngine(song: UkuSong | null): IAudioEngine {
 
     const scheduler = new LookaheadScheduler(clock, {
       onScheduleRefNote: (note, whenCtx, durSec) => {
-        synth.scheduleUkuleleNote(note.midi, whenCtx, durSec, note.velocity);
+        synth.scheduleUkuleleNote(
+          note.midi,
+          whenCtx,
+          durSec,
+          note.velocity,
+          note.stringIndex
+        );
       },
       onScheduleAccompanimentChord: (chord, whenCtx, durSec) => {
         const voicing =
           getChordVoicingById(chord.voicingId) ?? getChordVoicing(chord.symbol);
         if (!voicing) return;
         const midiNotes = voicingToMidiNotes(voicing, 'high-g');
-        synth.scheduleAccompanimentChord(midiNotes, whenCtx, durSec, 0.68);
+        const isFingerstyle = songRef.current?.meta.playStyle === 'fingerstyle';
+        synth.scheduleAccompanimentChord(
+          midiNotes,
+          whenCtx,
+          durSec,
+          isFingerstyle ? 0.35 : 0.68
+        );
       },
       onScheduleBassNote: (note, whenCtx, durSec) => {
         synth.scheduleBassNote(note.midi, whenCtx, durSec, note.velocity);
@@ -307,6 +320,30 @@ export function useAudioEngine(song: UkuSong | null): IAudioEngine {
     [ensureEngine]
   );
 
+  const playNotePreview = useCallback(
+    async (midi: number, stringIndex?: 0 | 1 | 2 | 3) => {
+      const engine = ensureEngine();
+      if (!engine) return;
+      if (engine.ctx.state === 'suspended') {
+        await engine.ctx.resume();
+      }
+      engine.synth.playNotePreview(midi, stringIndex);
+    },
+    [ensureEngine]
+  );
+
+  const playTabEventPreview = useCallback(
+    async (event: TabEvent) => {
+      const engine = ensureEngine();
+      if (!engine) return;
+      if (engine.ctx.state === 'suspended') {
+        await engine.ctx.resume();
+      }
+      engine.synth.playTabEventPreview(event);
+    },
+    [ensureEngine]
+  );
+
   const playMetronomeClick = useCallback(
     async (accent = false) => {
       const engine = ensureEngine();
@@ -332,6 +369,8 @@ export function useAudioEngine(song: UkuSong | null): IAudioEngine {
       getCurrentTimeSec,
       getAudioContextTimeSec,
       playChordPreview,
+      playNotePreview,
+      playTabEventPreview,
       playMetronomeClick,
     }),
     [
@@ -346,6 +385,8 @@ export function useAudioEngine(song: UkuSong | null): IAudioEngine {
       getCurrentTimeSec,
       getAudioContextTimeSec,
       playChordPreview,
+      playNotePreview,
+      playTabEventPreview,
       playMetronomeClick,
     ]
   );

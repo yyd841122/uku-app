@@ -13,6 +13,8 @@ import {
   voicingToMidiNotes,
 } from './chords-db';
 import { getStrumPattern } from './strum-patterns';
+import { deriveBeatSyncedLyrics, deriveTabEventsFromSong } from './tab-utils';
+import { FINGERSTYLE_SONGS } from './fingerstyle-songs';
 
 interface SectionBlueprint {
   readonly id: string;
@@ -175,8 +177,13 @@ function buildSongFromBlueprint(bp: SongBlueprint): UkuSong {
   const totalBars = currentBar - 1;
   const durationSec = totalBars * secPerBar;
   const { ukuleleRefNotes, bassNotes } = generateRefNotesForChords(chords, bp.bpm);
+  const lyrics = deriveBeatSyncedLyrics(chords, bp.bpm, bp.timeSignature);
+  const cleanChords: ChordEvent[] = chords.map((ev) => ({
+    ...ev,
+    lyric: ev.lyric ? ev.lyric.replace(/\|/g, '') : undefined,
+  }));
 
-  return {
+  const baseSong: UkuSong = {
     id: bp.id,
     meta: {
       title: bp.title,
@@ -188,16 +195,23 @@ function buildSongFromBlueprint(bp: SongBlueprint): UkuSong {
       timeSignature: bp.timeSignature,
       durationSec,
       difficulty: bp.difficulty,
+      playStyle: 'strum',
       tags: bp.tags,
       source: 'builtin',
     },
     sections,
     beatGrid,
-    chords,
+    chords: cleanChords,
+    lyrics,
     tracks: {
       ukuleleRefNotes,
       bassNotes,
     },
+  };
+
+  return {
+    ...baseSong,
+    tabEvents: deriveTabEventsFromSong(baseSong),
   };
 }
 
@@ -226,23 +240,23 @@ const BLUEPRINTS: readonly SongBlueprint[] = [
         id: 'verse-1',
         name: 'Verse 1',
         bars: [
-          { chords: [{ symbol: 'C', durationBeats: 4, lyric: '一闪一闪亮晶晶' }] },
+          { chords: [{ symbol: 'C', durationBeats: 4, lyric: '一闪|一闪|亮晶|晶' }] },
           {
             chords: [
-              { symbol: 'F', durationBeats: 2, lyric: '满天' },
-              { symbol: 'C', durationBeats: 2, lyric: '都是小星星' },
+              { symbol: 'F', durationBeats: 2, lyric: '满|天' },
+              { symbol: 'C', durationBeats: 2, lyric: '都是|小星星' },
             ],
           },
           {
             chords: [
-              { symbol: 'F', durationBeats: 2, lyric: '挂在' },
-              { symbol: 'C', durationBeats: 2, lyric: '天空放光明' },
+              { symbol: 'F', durationBeats: 2, lyric: '挂|在' },
+              { symbol: 'C', durationBeats: 2, lyric: '天空|放光明' },
             ],
           },
           {
             chords: [
-              { symbol: 'G7', durationBeats: 2, lyric: '好像' },
-              { symbol: 'C', durationBeats: 2, lyric: '许多小眼睛' },
+              { symbol: 'G7', durationBeats: 2, lyric: '好|像' },
+              { symbol: 'C', durationBeats: 2, lyric: '许多|小眼睛' },
             ],
           },
         ],
@@ -253,18 +267,18 @@ const BLUEPRINTS: readonly SongBlueprint[] = [
         bars: [
           {
             chords: [
-              { symbol: 'C', durationBeats: 2, lyric: '一闪' },
-              { symbol: 'F', durationBeats: 2, lyric: '一闪亮晶晶' },
+              { symbol: 'C', durationBeats: 2, lyric: '一|闪' },
+              { symbol: 'F', durationBeats: 2, lyric: '一闪|亮晶晶' },
             ],
           },
           {
             chords: [
-              { symbol: 'C', durationBeats: 2, lyric: '满天' },
-              { symbol: 'G7', durationBeats: 2, lyric: '都是小星星' },
+              { symbol: 'C', durationBeats: 2, lyric: '满|天' },
+              { symbol: 'G7', durationBeats: 2, lyric: '都是|小星星' },
             ],
           },
-          { chords: [{ symbol: 'C', durationBeats: 4, lyric: '闪耀在夜空' }] },
-          { chords: [{ symbol: 'C', durationBeats: 4, lyric: '晚安小星星' }] },
+          { chords: [{ symbol: 'C', durationBeats: 4, lyric: '闪耀|在|夜|空' }] },
+          { chords: [{ symbol: 'C', durationBeats: 4, lyric: '晚安|小小|星|星' }] },
         ],
       },
     ],
@@ -705,4 +719,7 @@ const BLUEPRINTS: readonly SongBlueprint[] = [
   },
 ];
 
-export const STARTER_SONGS: UkuSong[] = BLUEPRINTS.map(buildSongFromBlueprint);
+export const STARTER_SONGS: UkuSong[] = [
+  ...BLUEPRINTS.map(buildSongFromBlueprint),
+  ...FINGERSTYLE_SONGS,
+];

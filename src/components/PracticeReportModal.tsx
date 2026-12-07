@@ -1,9 +1,10 @@
 import { AlertTriangle, Award, Flame, Repeat, Shuffle, X } from 'lucide-react';
-import type { ReinforceConfig, WeakSpotReport } from '../contracts';
+import type { PlayStyle, ReinforceConfig, WeakSpotReport } from '../contracts';
 
 export interface PracticeReportModalProps {
   readonly open: boolean;
   readonly songTitle: string;
+  readonly playStyle?: PlayStyle;
   readonly report: WeakSpotReport | null;
   readonly onReinforceSection: (config: ReinforceConfig) => void;
   readonly onPracticeChordSwitch: (fromSymbol: string, toSymbol: string) => void;
@@ -13,6 +14,7 @@ export interface PracticeReportModalProps {
 export function PracticeReportModal({
   open,
   songTitle,
+  playStyle = 'strum',
   report,
   onReinforceSection,
   onPracticeChordSwitch,
@@ -63,7 +65,9 @@ export function PracticeReportModal({
             </div>
           </div>
           <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 text-center">
-            <div className="text-xs text-slate-400">和弦准确度 (55%)</div>
+            <div className="text-xs text-slate-400">
+              {playStyle === 'fingerstyle' ? '音符准确度 (55%)' : '和弦准确度 (55%)'}
+            </div>
             <div className="mt-1 text-2xl font-bold text-slate-100">{report.chordScore}%</div>
           </div>
           <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 text-center">

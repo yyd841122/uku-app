@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Award,
   Gauge,
+  LayoutGrid,
+  ListMusic,
   Mic,
   MicOff,
   Music2,
@@ -12,27 +14,34 @@ import {
   RotateCcw,
   Sliders,
   Sparkles,
+  StepForward,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import type {
   AudioCaptureMode,
   CalibrationResult,
+  DisplayStyle,
   EventJudgement,
   InstrumentId,
+  LyricBeatEvent,
   PracticeSessionRecord,
   ReinforceConfig,
+  TabEvent,
   UkuSong,
   WeakSpotReport,
 } from '../contracts';
+import { getSongLyrics, getSongTabEvents } from '../data/tab-utils';
 import { useAudioEngine } from '../engine/audio/useAudioEngine';
 import { PlayAlongCanvas } from '../engine/renderer/PlayAlongCanvas';
 import { useMicEngine } from '../engine/mic';
 import { ScoringEngine } from '../engine/scoring';
 import {
   getCalibrationOffsetMs,
+  getSavedDisplayStyle,
   getSavedMicConfig,
   saveCalibrationResult,
+  saveDisplayStyle,
   saveMicConfig,
   savePracticeSession,
 } from '../storage/practice-db';
@@ -52,6 +61,44 @@ const INSTRUMENTS: readonly { id: InstrumentId; label: string }[] = [
   { id: 'electric_piano', label: '电钢琴' },
   { id: 'strings', label: '弦乐' },
 ];
+
+const STRING_INDEX_NAMES: readonly ['G', 'C', 'E', 'A'] = ['G', 'C', 'E', 'A'];
+
+export const TAB_SCORING_WINDOW_SEC = 0.85;
+
+/**
+ * Single consistent target-selection helper for continuous fingerstyle play-along.
+ * Picks the nearest scorable TabEvent within `maxWindowSec` (midpoint-centered
+ * between adjacent notes so early attacks past midpoint cleanly target the upcoming note).
+ */
+export function findTargetTabEvent(
+  events: readonly TabEvent[],
+  timeSec: number,
+  maxWindowSec: number = TAB_SCORING_WINDOW_SEC
+): TabEvent | null {
+  let closest: TabEvent | null = null;
+  let minDist = Infinity;
+  for (const ev of events) {
+    const dist = Math.abs(ev.timeSec - timeSec);
+    if (dist < minDist) {
+      minDist = dist;
+      closest = ev;
+    }
+  }
+  return closest && minDist <= maxWindowSec ? closest : null;
+}
+
+function formatTabEventTarget(ev: TabEvent | null): string {
+  if (!ev || ev.notes.length === 0) return '准备开始';
+  return ev.notes
+    .map((n) => {
+      const strName = STRING_INDEX_NAMES[n.stringIndex];
+      const fretLabel = n.fret < 0 ? '闷音×' : n.fret === 0 ? '空弦0' : `${n.fret}品`;
+      const fingerLabel = n.finger ? `(${n.finger})` : '';
+      return `${strName}弦 ${fretLabel}${fingerLabel}`;
+    })
+    .join(' + ');
+}
 
 export function PlayAlongPage({
   song,
@@ -77,27 +124,74 @@ export function PlayAlongPage({
   const [activeReinforce, setActiveReinforce] = useState<ReinforceConfig | null>(null);
   const [showMicSettings, setShowMicSettings] = useState(false);
 
-  // Load persisted calibration offset and saved micConfig on mount
+  const isFingerstyle = song?.meta.playStyle === 'fingerstyle';
+  const savedDisplayStyleRef = useRef<DisplayStyle>('chord-cards');
+  const [displayStyle, setDisplayStyle] = useState<DisplayStyle>(
+    song?.meta.playStyle === 'fingerstyle' ? 'tab' : 'chord-cards'
+  );
+  const [fingerstyleMode, setFingerstyleMode] = useState<'play-along' | 'wait-for-note'>(
+    'play-along'
+  );
+  const [waitStepIndex, setWaitStepIndex] = useState(0);
+
+  const scorableTabEvents = useMemo<readonly TabEvent[]>(() => {
+    if (!song) return [];
+    return getSongTabEvents(song).filter(
+      (ev) => ev.scorable !== false && ev.notes.length > 0
+    );
+  }, [song]);
+
+  const songLyrics = useMemo<readonly LyricBeatEvent[]>(() => {
+    if (!song) return [];
+    const explicit = getSongLyrics(song);
+    if (explicit.length > 0) return explicit;
+    const fallback: LyricBeatEvent[] = [];
+    for (const ch of song.chords) {
+      if (!ch.lyric) continue;
+      fallback.push({
+        id: `fallback-lyric-${ch.id}`,
+        sectionId: ch.sectionId,
+        bar: ch.bar,
+        beat: ch.beat,
+        timeSec: ch.timeSec,
+        durationBeats: ch.durationBeats,
+        durationSec: ch.durationSec,
+        text: ch.lyric,
+        chordEventId: ch.id,
+      });
+    }
+    return fallback;
+  }, [song]);
+
+  // Load persisted calibration offset, saved micConfig, and saved displayStyle on mount
   useEffect(() => {
     let cancelled = false;
-    void Promise.all([getCalibrationOffsetMs(), getSavedMicConfig()]).then(
-      ([offset, savedMic]) => {
-        if (!cancelled) {
-          setCalibrationOffsetMs(offset);
-          void mic.updateConfig({
-            ...(savedMic ?? {}),
-            calibrationOffsetMs: offset,
-          });
+    void Promise.all([
+      getCalibrationOffsetMs(),
+      getSavedMicConfig(),
+      getSavedDisplayStyle(),
+    ]).then(([offset, savedMic, savedStyle]) => {
+      if (!cancelled) {
+        setCalibrationOffsetMs(offset);
+        void mic.updateConfig({
+          ...(savedMic ?? {}),
+          calibrationOffsetMs: offset,
+        });
+        if (savedStyle) {
+          savedDisplayStyleRef.current = savedStyle;
+          if (song?.meta.playStyle !== 'fingerstyle') {
+            setDisplayStyle(savedStyle);
+          }
         }
       }
-    );
+    });
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Reset scoring whenever song changes
+  // Reset scoring & smart-default view style whenever song changes
   useEffect(() => {
     if (song) {
       scoringRef.current.reset(song);
@@ -105,9 +199,24 @@ export function PlayAlongPage({
       setJudgements({});
       setActiveReinforce(null);
       setLatestReport(null);
+      setFingerstyleMode('play-along');
+      setWaitStepIndex(0);
+      setDisplayStyle(
+        song.meta.playStyle === 'fingerstyle' ? 'tab' : savedDisplayStyleRef.current
+      );
       sessionStartRef.current = new Date().toISOString();
     }
   }, [song]);
+
+  const handleChangeDisplayStyle = useCallback((nextStyle: DisplayStyle) => {
+    setDisplayStyle(nextStyle);
+    savedDisplayStyleRef.current = nextStyle;
+    void saveDisplayStyle(nextStyle);
+  }, []);
+
+  // Keep live playback status in a ref so mic listeners never read a stale closure
+  const playbackStatusRef = useRef(audio.state.status);
+  playbackStatusRef.current = audio.state.status;
 
   // Reset ended-run guard whenever playback restarts
   useEffect(() => {
@@ -116,9 +225,56 @@ export function PlayAlongPage({
     }
   }, [audio.state.status]);
 
-  // Keep mic expected chord synced to active chord during playback
+  // Active & waiting tab events for fingerstyle practice
+  const waitingTabEvent: TabEvent | null =
+    isFingerstyle && fingerstyleMode === 'wait-for-note'
+      ? (scorableTabEvents[waitStepIndex] ?? null)
+      : null;
+
+  const playAlongTargetTabEvent: TabEvent | null = useMemo(() => {
+    if (!isFingerstyle || scorableTabEvents.length === 0) return null;
+    return findTargetTabEvent(scorableTabEvents, audio.state.currentTimeSec);
+  }, [isFingerstyle, scorableTabEvents, audio.state.currentTimeSec]);
+
+  const activeTabEvent: TabEvent | null = useMemo(() => {
+    if (!isFingerstyle || scorableTabEvents.length === 0) return null;
+    if (waitingTabEvent) return waitingTabEvent;
+    if (playAlongTargetTabEvent) return playAlongTargetTabEvent;
+    const t = audio.state.currentTimeSec;
+    return (
+      scorableTabEvents.find((ev) => ev.timeSec >= t) ??
+      scorableTabEvents[scorableTabEvents.length - 1]
+    );
+  }, [
+    isFingerstyle,
+    scorableTabEvents,
+    waitingTabEvent,
+    playAlongTargetTabEvent,
+    audio.state.currentTimeSec,
+  ]);
+
+  // Keep mic expected chord / tab event synced during playback or Wait-for-Note
   useEffect(() => {
-    if (!song || audio.state.status !== 'playing') {
+    if (!song) {
+      mic.setExpectedChord(null);
+      mic.setExpectedTabEvent(null);
+      return;
+    }
+
+    if (isFingerstyle) {
+      mic.setExpectedChord(null);
+      if (fingerstyleMode === 'wait-for-note') {
+        mic.setExpectedTabEvent(waitingTabEvent);
+      } else if (audio.state.status === 'playing') {
+        mic.setExpectedTabEvent(playAlongTargetTabEvent);
+      } else {
+        mic.setExpectedTabEvent(null);
+      }
+      return;
+    }
+
+    mic.setExpectedTabEvent(null);
+    if (audio.state.status !== 'playing') {
       mic.setExpectedChord(null);
       return;
     }
@@ -136,15 +292,19 @@ export function PlayAlongPage({
     }
   }, [
     song,
+    isFingerstyle,
+    fingerstyleMode,
+    waitingTabEvent,
+    playAlongTargetTabEvent,
     audio.state.status,
     audio.state.activeChordEventId,
     audio.state.currentTimeSec,
     mic,
   ]);
 
-  // Subscribe to real-time chord detections when mic scoring is active
+  // Subscribe to real-time chord detections when mic scoring is active (strum songs)
   useEffect(() => {
-    if (!song || noMicPracticeMode || mic.status !== 'active') return;
+    if (!song || isFingerstyle || noMicPracticeMode || mic.status !== 'active') return;
     const unsub = mic.onChordDetected((event) => {
       // Find nearest chord event around detected songTimeSec
       let closest = song.chords[0];
@@ -162,7 +322,73 @@ export function PlayAlongPage({
       }
     });
     return unsub;
-  }, [song, noMicPracticeMode, mic]);
+  }, [song, isFingerstyle, noMicPracticeMode, mic]);
+
+  // Subscribe to real-time note detections for fingerstyle play-along & Wait-for-Note
+  useEffect(() => {
+    if (!song || !isFingerstyle || noMicPracticeMode || mic.status !== 'active') return;
+    const unsub = mic.onNoteDetected((event) => {
+      if (fingerstyleMode === 'wait-for-note') {
+        if (!waitingTabEvent || event.expectedMidis.length === 0) return;
+        scoringRef.current.recordNoteDetection(event, waitingTabEvent);
+        setJudgements({ ...scoringRef.current.getJudgementMap() });
+        if (event.isMatch && scorableTabEvents.length > 0) {
+          const nextIdx = (waitStepIndex + 1) % scorableTabEvents.length;
+          setWaitStepIndex(nextIdx);
+          const nextEv = scorableTabEvents[nextIdx];
+          if (nextEv) {
+            audio.seek(nextEv.timeSec);
+          }
+        }
+        return;
+      }
+
+      // Continuous play-along: ignore detections while paused/idle or without an active target
+      if (playbackStatusRef.current !== 'playing') return;
+      if (event.expectedMidis.length === 0) return;
+
+      const target = findTargetTabEvent(scorableTabEvents, event.songTimeSec);
+      if (target) {
+        scoringRef.current.recordNoteDetection(event, target);
+        setJudgements({ ...scoringRef.current.getJudgementMap() });
+      }
+    });
+    return unsub;
+  }, [
+    song,
+    isFingerstyle,
+    noMicPracticeMode,
+    mic,
+    fingerstyleMode,
+    waitingTabEvent,
+    waitStepIndex,
+    scorableTabEvents,
+    audio,
+  ]);
+
+  const handleSelectFingerstyleMode = (mode: 'play-along' | 'wait-for-note') => {
+    setFingerstyleMode(mode);
+    if (mode === 'wait-for-note' && scorableTabEvents.length > 0) {
+      audio.pause();
+      const now = audio.getCurrentTimeSec();
+      const idx = Math.max(
+        0,
+        scorableTabEvents.findIndex((ev) => ev.timeSec >= now - 0.05)
+      );
+      setWaitStepIndex(idx);
+      audio.seek(scorableTabEvents[idx].timeSec);
+    }
+  };
+
+  const handleWaitStepNext = () => {
+    if (scorableTabEvents.length === 0) return;
+    const nextIdx = (waitStepIndex + 1) % scorableTabEvents.length;
+    setWaitStepIndex(nextIdx);
+    const nextEv = scorableTabEvents[nextIdx];
+    if (nextEv) {
+      audio.seek(nextEv.timeSec);
+    }
+  };
 
   const persistAndShowReport = useCallback(
     async (targetSong: UkuSong, usedMic: boolean) => {
@@ -277,14 +503,92 @@ export function PlayAlongPage({
     scoringRef.current.reset(song);
     sessionStartRef.current = new Date().toISOString();
 
+    const secondSectionId = song.sections[1]?.id ?? song.sections[0]?.id;
+
+    // Fingerstyle demo simulation over TabEvents
+    if (song.meta.playStyle === 'fingerstyle' && scorableTabEvents.length > 0) {
+      scorableTabEvents.forEach((ev, idx) => {
+        const expectedMidis = ev.notes
+          .map((n) => n.midi)
+          .filter((m) => m > 0);
+        const primaryMidi = expectedMidis[0] ?? 69;
+        const primaryHz = 440 * Math.pow(2, (primaryMidi - 69) / 12);
+        const inWeakSection = ev.sectionId === secondSectionId;
+
+        if (!inWeakSection) {
+          scoringRef.current.recordNoteDetection(
+            {
+              songTimeSec: ev.timeSec + 0.025,
+              detectedMidi: primaryMidi,
+              detectedNoteName: ev.chordSymbol ?? `M${primaryMidi}`,
+              expectedMidis,
+              frequencyHz: primaryHz,
+              clarity: 0.94,
+              isMatch: true,
+              timingOffsetMs: 25,
+              centsOffset: 4,
+            },
+            ev
+          );
+        } else if (idx % 3 === 0) {
+          scoringRef.current.recordNoteDetection(
+            {
+              songTimeSec: ev.timeSec + 0.26,
+              detectedMidi: primaryMidi,
+              detectedNoteName: ev.chordSymbol ?? `M${primaryMidi}`,
+              expectedMidis,
+              frequencyHz: primaryHz,
+              clarity: 0.84,
+              isMatch: true,
+              timingOffsetMs: 260,
+              centsOffset: 15,
+            },
+            ev
+          );
+        } else if (idx % 3 === 1) {
+          scoringRef.current.recordNoteDetection(
+            {
+              songTimeSec: ev.timeSec + 0.18,
+              detectedMidi: primaryMidi + 2,
+              detectedNoteName: `M${primaryMidi + 2}`,
+              expectedMidis,
+              frequencyHz: primaryHz * Math.pow(2, 2 / 12),
+              clarity: 0.78,
+              isMatch: false,
+              timingOffsetMs: 180,
+              centsOffset: 200,
+            },
+            ev
+          );
+        } else {
+          scoringRef.current.recordNoteDetection(
+            {
+              songTimeSec: ev.timeSec + 0.08,
+              detectedMidi: primaryMidi,
+              detectedNoteName: ev.chordSymbol ?? `M${primaryMidi}`,
+              expectedMidis,
+              frequencyHz: primaryHz,
+              clarity: 0.9,
+              isMatch: true,
+              timingOffsetMs: 80,
+              centsOffset: 8,
+            },
+            ev
+          );
+        }
+      });
+
+      setJudgements({ ...scoringRef.current.getJudgementMap() });
+      await persistAndShowReport(song, false);
+      return;
+    }
+
     const chords = song.chords;
     if (chords.length === 0) {
       // Fallback synthetic event if song is a minimal stub
       setReportOpen(true);
       return;
     }
-
-    const secondSectionId = song.sections[1]?.id ?? song.sections[0]?.id;
 
     chords.forEach((chord, idx) => {
       const inWeakSection = chord.sectionId === secondSectionId;
@@ -373,20 +677,79 @@ export function PlayAlongPage({
   const isPlaying = audio.state.status === 'playing';
   const { mixer } = audio.state;
 
+  // Active-beat karaoke indicator data
+  const nowSec = audio.state.currentTimeSec;
+  let currentBar = 1;
+  let currentBeat = 1;
+  for (const bp of song.beatGrid) {
+    if (bp.timeSec <= nowSec + 0.05) {
+      currentBar = bp.bar;
+      currentBeat = bp.beat;
+    } else {
+      break;
+    }
+  }
+  const activeLyric =
+    songLyrics.find(
+      (l) => nowSec >= l.timeSec - 0.04 && nowSec < l.timeSec + Math.max(0.08, l.durationSec)
+    ) ?? null;
+  const upcomingLyric =
+    songLyrics.find((l) => l.timeSec > (activeLyric ? activeLyric.timeSec : nowSec)) ??
+    null;
+
   return (
     <div className="space-y-4">
-      {/* Top Song Header & Transport */}
+      {/* Top Song Header, View Switcher & Transport */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h1 className="truncate text-xl font-extrabold text-slate-50">
               {song.meta.title}
             </h1>
+            {isFingerstyle && (
+              <span className="rounded-full border border-violet-500/40 bg-violet-500/20 px-2 py-0.5 text-[11px] font-semibold text-violet-300">
+                指弹练习
+              </span>
+            )}
             <span className="rounded-md bg-slate-800 px-2 py-0.5 font-mono text-xs text-amber-300">
               {song.meta.key} 调 · {song.meta.bpm} BPM
             </span>
           </div>
           <p className="text-xs text-slate-400">{song.meta.artist}</p>
+        </div>
+
+        {/* View Switcher (和弦卡片流 | 四线谱) */}
+        <div
+          className="inline-flex rounded-xl border border-slate-700/80 bg-slate-950/80 p-1"
+          role="group"
+          aria-label="曲谱视图切换"
+        >
+          <button
+            type="button"
+            aria-pressed={displayStyle === 'chord-cards'}
+            onClick={() => handleChangeDisplayStyle('chord-cards')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              displayStyle === 'chord-cards'
+                ? 'bg-amber-500 text-slate-950 shadow-sm'
+                : 'text-slate-300 hover:text-slate-100'
+            }`}
+          >
+            <LayoutGrid className="h-3.5 w-3.5" />
+            和弦卡片流
+          </button>
+          <button
+            type="button"
+            aria-pressed={displayStyle === 'tab'}
+            onClick={() => handleChangeDisplayStyle('tab')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              displayStyle === 'tab'
+                ? 'bg-sky-400 text-slate-950 shadow-sm'
+                : 'text-slate-300 hover:text-slate-100'
+            }`}
+          >
+            <ListMusic className="h-3.5 w-3.5" />
+            四线谱
+          </button>
         </div>
 
         {/* Transport Controls */}
@@ -471,16 +834,134 @@ export function PlayAlongPage({
         </div>
       )}
 
-      {/* 60fps Highway Canvas */}
+      {/* Fingerstyle Practice Panel */}
+      {isFingerstyle && (
+        <div
+          data-testid="fingerstyle-practice-panel"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-violet-500/35 bg-violet-950/25 px-4 py-3"
+        >
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="rounded-full border border-violet-400/40 bg-violet-500/20 px-2.5 py-0.5 text-xs font-bold text-violet-200">
+              指弹练习
+            </span>
+
+            {/* Practice Mode Toggle: 跟弹模式 vs 等待音符 */}
+            <div
+              className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs"
+              role="group"
+              aria-label="指弹练习模式"
+            >
+              <button
+                type="button"
+                aria-pressed={fingerstyleMode === 'play-along'}
+                onClick={() => handleSelectFingerstyleMode('play-along')}
+                className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                  fingerstyleMode === 'play-along'
+                    ? 'bg-violet-500 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                跟弹模式
+              </button>
+              <button
+                type="button"
+                aria-pressed={fingerstyleMode === 'wait-for-note'}
+                onClick={() => handleSelectFingerstyleMode('wait-for-note')}
+                className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                  fingerstyleMode === 'wait-for-note'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                等待音符
+              </button>
+            </div>
+
+            {/* Current Target Note Chip */}
+            <div
+              data-testid="fingerstyle-target-chip"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1 font-mono text-xs text-amber-200"
+            >
+              <span className="text-slate-400">目标音：</span>
+              <strong>{formatTabEventTarget(activeTabEvent)}</strong>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!activeTabEvent}
+              onClick={() => {
+                if (activeTabEvent) {
+                  void audio.playTabEventPreview(activeTabEvent);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              试听该音
+            </button>
+
+            {fingerstyleMode === 'wait-for-note' && (
+              <>
+                <span className="font-mono text-xs text-slate-400">
+                  {scorableTabEvents.length > 0
+                    ? `${waitStepIndex + 1} / ${scorableTabEvents.length}`
+                    : '0 / 0'}
+                </span>
+                <button
+                  type="button"
+                  disabled={scorableTabEvents.length === 0}
+                  onClick={handleWaitStepNext}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                >
+                  <StepForward className="h-3.5 w-3.5" />
+                  下一音 (步进)
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 60fps Play-Along Canvas (Chord Card Flow or 4-String Tab) */}
       <PlayAlongCanvas
         song={song}
         getCurrentTimeSec={audio.getCurrentTimeSec}
         isPlaying={isPlaying}
         loopRange={audio.state.loopRange}
         judgements={judgements}
+        displayStyle={displayStyle}
+        waitingTabEventId={waitingTabEvent?.id ?? null}
         onSeek={audio.seek}
         className="h-64 w-full rounded-2xl border border-slate-800 bg-slate-900 sm:h-72"
       />
+
+      {/* Active-Beat Karaoke Indicator (mobile-friendly bar/beat + lyric readout) */}
+      <div
+        data-testid="karaoke-indicator"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-slate-900/75 px-4 py-2 text-xs"
+      >
+        <span className="shrink-0 rounded-md bg-slate-800 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-300">
+          第 {currentBar} 小节 · 第 {currentBeat} 拍
+        </span>
+        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+          {activeLyric ? (
+            <span className="truncate rounded-md bg-amber-500/20 px-2 py-0.5 font-semibold text-amber-200">
+              {activeLyric.text}
+            </span>
+          ) : (
+            <span className="text-slate-500">
+              {songLyrics.length > 0 ? '间奏 / 准备演唱' : '纯乐器练习'}
+            </span>
+          )}
+          {upcomingLyric && (
+            <span className="truncate text-slate-400">
+              下一拍：{upcomingLyric.text}
+            </span>
+          )}
+        </div>
+      </div>
 
       {/* Section Quick Selector & A-B Loop Pills */}
       {song.sections.length > 0 && (
@@ -573,6 +1054,19 @@ export function PlayAlongPage({
             {noMicPracticeMode ? (
               <span className="rounded-full bg-slate-800 px-3 py-1 text-slate-300">
                 无麦纯跟练模式
+              </span>
+            ) : mic.status === 'active' && isFingerstyle && mic.latestNote ? (
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-mono font-semibold ${
+                  mic.latestNote.isMatch
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'bg-amber-500/20 text-amber-300'
+                }`}
+              >
+                <Activity className="h-3.5 w-3.5" />
+                识别：{mic.latestNote.detectedNoteName ?? '--'} (
+                {Math.round(mic.latestNote.frequencyHz)}Hz)
+                {mic.latestNote.isMatch ? ' ✓' : ''}
               </span>
             ) : mic.status === 'active' && mic.latestChord ? (
               <span
@@ -812,6 +1306,7 @@ export function PlayAlongPage({
       <PracticeReportModal
         open={reportOpen}
         songTitle={song.meta.title}
+        playStyle={song.meta.playStyle}
         report={latestReport}
         onReinforceSection={handleReinforceSection}
         onPracticeChordSwitch={(from, to) => {

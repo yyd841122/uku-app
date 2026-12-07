@@ -5,11 +5,14 @@ import {
   type IMicEngine,
   type MicConfig,
   type MicStatus,
+  type NoteDetectionEvent,
   type StrumOnsetEvent,
+  type TabEvent,
   type TunerReading,
 } from '../../contracts';
 import { computeChroma, SpectralFluxOnsetDetector } from './chroma-dsp';
 import { matchChord } from './chord-matcher';
+import { matchPluckedNote } from './note-matcher';
 import { analyzeTunerFrame } from './tuner-mpm';
 
 export interface MicEngineOptions {
@@ -40,6 +43,7 @@ export class MicEngine implements IMicEngine {
 
   private expectedChordSymbol: string | null = null;
   private expectedChordTimeSec: number | null = null;
+  private expectedTabEvent: TabEvent | null = null;
 
   // Post-onset sustain capture: wait ~30ms past transient, then evaluate sustain frame
   private pendingOnset: {
@@ -49,9 +53,21 @@ export class MicEngine implements IMicEngine {
     framesToWait: number;
   } | null = null;
 
+  // Post-onset pluck capture: 1-hop transient skip for fingerstyle notes
+  private pendingNoteOnset: {
+    songTimeSec: number;
+    expectedTabEvent: TabEvent | null;
+    framesToWait: number;
+  } | null = null;
+
+  private lastContinuousNoteCheckMs = 0;
+  private lastMatchedMidis: readonly number[] = [];
+  private sustainGateActive = false;
+
   private readonly tunerListeners = new Set<(reading: TunerReading) => void>();
   private readonly onsetListeners = new Set<(event: StrumOnsetEvent) => void>();
   private readonly chordListeners = new Set<(event: ChordDetectionEvent) => void>();
+  private readonly noteListeners = new Set<(event: NoteDetectionEvent) => void>();
   private readonly stateListeners = new Set<() => void>();
 
   constructor(options: MicEngineOptions = {}) {
@@ -274,6 +290,10 @@ export class MicEngine implements IMicEngine {
       this.audioContext = null;
     }
     this.pendingOnset = null;
+    this.pendingNoteOnset = null;
+    this.lastContinuousNoteCheckMs = 0;
+    this.lastMatchedMidis = [];
+    this.sustainGateActive = false;
     if (resetStatus) {
       this._status = 'idle';
       this.notifyState();
@@ -315,6 +335,27 @@ export class MicEngine implements IMicEngine {
     this.expectedChordTimeSec = expectedTimeSec ?? null;
   }
 
+  setExpectedTabEvent(event: TabEvent | null): void {
+    const prevId = this.expectedTabEvent?.id ?? null;
+    const nextId = event?.id ?? null;
+    this.expectedTabEvent = event;
+
+    if (!event) {
+      this.sustainGateActive = false;
+      return;
+    }
+
+    if (nextId !== prevId) {
+      const nextMidis = event.notes
+        .filter((n) => n.fret >= 0 && n.midi > 0)
+        .map((n) => n.midi);
+      const overlapsRecentMatch =
+        this.lastMatchedMidis.length > 0 &&
+        nextMidis.some((m) => this.lastMatchedMidis.includes(m));
+      this.sustainGateActive = overlapsRecentMatch;
+    }
+  }
+
   onTunerReading(listener: (reading: TunerReading) => void): () => void {
     this.tunerListeners.add(listener);
     return () => this.tunerListeners.delete(listener);
@@ -328,6 +369,11 @@ export class MicEngine implements IMicEngine {
   onChordDetected(listener: (event: ChordDetectionEvent) => void): () => void {
     this.chordListeners.add(listener);
     return () => this.chordListeners.delete(listener);
+  }
+
+  onNoteDetected(listener: (event: NoteDetectionEvent) => void): () => void {
+    this.noteListeners.add(listener);
+    return () => this.noteListeners.delete(listener);
   }
 
   /**
@@ -349,8 +395,12 @@ export class MicEngine implements IMicEngine {
       }
     }
 
-    // 2. Spectral-flux onset detection (if onset or chord listeners are active)
-    if (this.onsetListeners.size > 0 || this.chordListeners.size > 0) {
+    // 2. Spectral-flux onset detection (if onset, chord, or note listeners are active)
+    if (
+      this.onsetListeners.size > 0 ||
+      this.chordListeners.size > 0 ||
+      this.noteListeners.size > 0
+    ) {
       const onsetCheck = this.onsetDetector.processFrame(pcm, sampleRate, nowMs);
       if (onsetCheck.isOnset) {
         const onsetEvent: StrumOnsetEvent = {
@@ -372,34 +422,148 @@ export class MicEngine implements IMicEngine {
             framesToWait: 2,
           };
         }
-      } else if (this.pendingOnset) {
-        this.pendingOnset.framesToWait -= 1;
-        if (this.pendingOnset.framesToWait <= 0) {
-          const pending = this.pendingOnset;
-          this.pendingOnset = null;
 
-          const chroma = computeChroma(pcm, sampleRate);
-          const match = matchChord(chroma, pending.expectedSymbol);
-          const timingOffsetMs =
-            pending.expectedTimeSec !== null
-              ? Math.round((pending.songTimeSec - pending.expectedTimeSec) * 1000)
-              : 0;
-
-          const chordEvent: ChordDetectionEvent = {
-            songTimeSec: pending.songTimeSec,
-            detectedSymbol: match.detectedSymbol,
-            expectedSymbol: pending.expectedSymbol,
-            confidence: match.confidence,
-            chroma: Array.from(chroma),
-            isMatch: match.isMatch,
-            timingOffsetMs,
+        if (this.noteListeners.size > 0) {
+          // Fresh onset clears any repeated-pitch sustain gate immediately
+          this.sustainGateActive = false;
+          // Wait 1 hop frame (~21ms) past pluck transient for crisp MPM pitch lock
+          this.pendingNoteOnset = {
+            songTimeSec: compensatedSongTimeSec,
+            expectedTabEvent: this.expectedTabEvent,
+            framesToWait: 1,
           };
+        }
+      } else {
+        // Release repeated-pitch sustain gate once string energy decays below threshold
+        if (this.sustainGateActive) {
+          const minRms = this._config.audioMode === 'speaker' ? 0.008 : 0.005;
+          if (onsetCheck.rms < minRms) {
+            this.sustainGateActive = false;
+            this.lastMatchedMidis = [];
+          }
+        }
+        if (this.pendingOnset) {
+          this.pendingOnset.framesToWait -= 1;
+          if (this.pendingOnset.framesToWait <= 0) {
+            const pending = this.pendingOnset;
+            this.pendingOnset = null;
 
-          for (const listener of this.chordListeners) {
-            listener(chordEvent);
+            const chroma = computeChroma(pcm, sampleRate);
+            const match = matchChord(chroma, pending.expectedSymbol);
+            const timingOffsetMs =
+              pending.expectedTimeSec !== null
+                ? Math.round((pending.songTimeSec - pending.expectedTimeSec) * 1000)
+                : 0;
+
+            const chordEvent: ChordDetectionEvent = {
+              songTimeSec: pending.songTimeSec,
+              detectedSymbol: match.detectedSymbol,
+              expectedSymbol: pending.expectedSymbol,
+              confidence: match.confidence,
+              chroma: Array.from(chroma),
+              isMatch: match.isMatch,
+              timingOffsetMs,
+            };
+
+            for (const listener of this.chordListeners) {
+              listener(chordEvent);
+            }
+          }
+        }
+
+        if (this.pendingNoteOnset) {
+          this.pendingNoteOnset.framesToWait -= 1;
+          if (this.pendingNoteOnset.framesToWait <= 0) {
+            const pending = this.pendingNoteOnset;
+            this.pendingNoteOnset = null;
+            this.emitPluckedNoteDetection(
+              pcm,
+              sampleRate,
+              pending.songTimeSec,
+              pending.expectedTabEvent,
+              false
+            );
+            this.lastContinuousNoteCheckMs = nowMs;
           }
         }
       }
+
+      // 3. Throttled continuous pitch detection (~120ms) when an expected TabEvent is set
+      //    (enables Wait-for-Note step mode even on soft fingerstyle plucks)
+      if (
+        this.noteListeners.size > 0 &&
+        this.expectedTabEvent !== null &&
+        !this.pendingNoteOnset &&
+        nowMs - this.lastContinuousNoteCheckMs >= 120
+      ) {
+        this.lastContinuousNoteCheckMs = nowMs;
+        this.emitPluckedNoteDetection(
+          pcm,
+          sampleRate,
+          compensatedSongTimeSec,
+          this.expectedTabEvent,
+          true
+        );
+      }
+    }
+  }
+
+  private emitPluckedNoteDetection(
+    pcm: Float32Array,
+    sampleRate: number,
+    songTimeSec: number,
+    tabEvent: TabEvent | null,
+    isContinuousPoll: boolean
+  ): void {
+    const expectedMidis = tabEvent
+      ? tabEvent.notes.filter((n) => n.fret >= 0 && n.midi > 0).map((n) => n.midi)
+      : [];
+
+    const match = matchPluckedNote(pcm, sampleRate, expectedMidis, {
+      audioMode: this._config.audioMode,
+      tuning: this._config.tuning,
+    });
+
+    if (isContinuousPoll && this.sustainGateActive) {
+      if (match.isMatch) {
+        // Still ringing from previous identical note: suppress until decay or fresh onset
+        return;
+      }
+      // Pitch lost or changed away from sustained note: release gate
+      this.sustainGateActive = false;
+      this.lastMatchedMidis = [];
+    }
+
+    if (match.detectedMidi === null && !match.isMatch) {
+      return;
+    }
+
+    if (match.isMatch) {
+      const matchedSet = new Set<number>(expectedMidis);
+      if (match.detectedMidi !== null) {
+        matchedSet.add(match.detectedMidi);
+      }
+      this.lastMatchedMidis = Array.from(matchedSet);
+    }
+
+    const timingOffsetMs = tabEvent
+      ? Math.round((songTimeSec - tabEvent.timeSec) * 1000)
+      : 0;
+
+    const noteEvent: NoteDetectionEvent = {
+      songTimeSec,
+      detectedMidi: match.detectedMidi,
+      detectedNoteName: match.detectedNoteName,
+      expectedMidis,
+      frequencyHz: match.frequencyHz,
+      clarity: match.clarity,
+      isMatch: match.isMatch,
+      timingOffsetMs,
+      centsOffset: match.centsOffset,
+    };
+
+    for (const listener of this.noteListeners) {
+      listener(noteEvent);
     }
   }
 }
@@ -408,6 +572,7 @@ export interface UseMicEngineResult extends IMicEngine {
   readonly latestTuner: TunerReading | null;
   readonly latestChord: ChordDetectionEvent | null;
   readonly latestOnset: StrumOnsetEvent | null;
+  readonly latestNote: NoteDetectionEvent | null;
 }
 
 /**
@@ -430,6 +595,7 @@ export function useMicEngine(options: MicEngineOptions = {}): UseMicEngineResult
   const [latestTuner, setLatestTuner] = useState<TunerReading | null>(null);
   const [latestChord, setLatestChord] = useState<ChordDetectionEvent | null>(null);
   const [latestOnset, setLatestOnset] = useState<StrumOnsetEvent | null>(null);
+  const [latestNote, setLatestNote] = useState<NoteDetectionEvent | null>(null);
 
   useEffect(() => {
     const engine = engineRef.current!;
@@ -437,12 +603,14 @@ export function useMicEngine(options: MicEngineOptions = {}): UseMicEngineResult
     const unsubTuner = engine.onTunerReading((r) => setLatestTuner(r));
     const unsubOnset = engine.onStrumOnset((e) => setLatestOnset(e));
     const unsubChord = engine.onChordDetected((e) => setLatestChord(e));
+    const unsubNote = engine.onNoteDetected((e) => setLatestNote(e));
 
     return () => {
       unsubState();
       unsubTuner();
       unsubOnset();
       unsubChord();
+      unsubNote();
       engine.stop();
     };
   }, []);
@@ -463,6 +631,10 @@ export function useMicEngine(options: MicEngineOptions = {}): UseMicEngineResult
     engineRef.current!.setExpectedChord(symbol, expectedTimeSec);
   }, []);
 
+  const setExpectedTabEvent = useCallback((event: TabEvent | null) => {
+    engineRef.current!.setExpectedTabEvent(event);
+  }, []);
+
   const onTunerReading = useCallback((listener: (reading: TunerReading) => void) => {
     return engineRef.current!.onTunerReading(listener);
   }, []);
@@ -475,6 +647,10 @@ export function useMicEngine(options: MicEngineOptions = {}): UseMicEngineResult
     return engineRef.current!.onChordDetected(listener);
   }, []);
 
+  const onNoteDetected = useCallback((listener: (event: NoteDetectionEvent) => void) => {
+    return engineRef.current!.onNoteDetected(listener);
+  }, []);
+
   const engine = engineRef.current;
 
   return useMemo<UseMicEngineResult>(
@@ -485,13 +661,16 @@ export function useMicEngine(options: MicEngineOptions = {}): UseMicEngineResult
       latestTuner,
       latestChord,
       latestOnset,
+      latestNote,
       start,
       stop,
       updateConfig,
       setExpectedChord,
+      setExpectedTabEvent,
       onTunerReading,
       onStrumOnset,
       onChordDetected,
+      onNoteDetected,
     }),
     [
       engine.status,
@@ -500,13 +679,16 @@ export function useMicEngine(options: MicEngineOptions = {}): UseMicEngineResult
       latestTuner,
       latestChord,
       latestOnset,
+      latestNote,
       start,
       stop,
       updateConfig,
       setExpectedChord,
+      setExpectedTabEvent,
       onTunerReading,
       onStrumOnset,
       onChordDetected,
+      onNoteDetected,
     ]
   );
 }

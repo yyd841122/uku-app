@@ -6,6 +6,7 @@ import type {
   ReinforceConfig,
   SectionScore,
   SongSection,
+  TabEvent,
   UkuSong,
   WeakSpotItem,
   WeakSpotReport,
@@ -29,6 +30,7 @@ export function rhythmPointsForGrade(grade: JudgementGrade, absOffsetMs: number)
     case 'late':
       return Math.max(20, 60 - Math.min(40, Math.round((absOffsetMs - 250) / 10)));
     case 'wrong_chord':
+    case 'wrong_note':
       return absOffsetMs <= 120 ? 40 : absOffsetMs <= 250 ? 25 : 10;
     case 'miss':
       return 0;
@@ -129,6 +131,13 @@ function getChordsForSection(song: UkuSong, section: SongSection): readonly Chor
   return song.chords.filter((c) => c.bar >= section.startBar && c.bar <= section.endBar);
 }
 
+function getTabEventsForSection(song: UkuSong, section: SongSection): readonly TabEvent[] {
+  const scorable = (song.tabEvents ?? []).filter((ev) => ev.scorable !== false);
+  const byId = scorable.filter((ev) => ev.sectionId === section.id);
+  if (byId.length > 0) return byId;
+  return scorable.filter((ev) => ev.bar >= section.startBar && ev.bar <= section.endBar);
+}
+
 /**
  * Analyze chord-to-chord transitions within each section to pinpoint bottleneck switches
  * (e.g. F -> G with high error rate or average late delay).
@@ -223,23 +232,33 @@ export function analyzeWeakSpots(
   song: UkuSong,
   judgements: readonly EventJudgement[]
 ): WeakSpotReport {
-  const judgementByChordId: Record<string, EventJudgement> = {};
+  const isFingerstyle =
+    song.meta.playStyle === 'fingerstyle' &&
+    Boolean(song.tabEvents && song.tabEvents.length > 0);
+
+  const judgementByEventId: Record<string, EventJudgement> = {};
   for (const j of judgements) {
-    judgementByChordId[j.chordEventId] = j;
+    const key = isFingerstyle ? (j.tabEventId ?? j.chordEventId) : j.chordEventId;
+    judgementByEventId[key] = j;
   }
 
   const aggregate = computeAggregateScores(judgements);
   const sections = resolveSections(song);
-  const bottlenecks = detectTransitionBottlenecks(song, judgementByChordId);
+  const bottlenecks = isFingerstyle
+    ? []
+    : detectTransitionBottlenecks(song, judgementByEventId);
 
   const sectionScores: SectionScore[] = [];
   const weakSpots: WeakSpotItem[] = [];
 
   for (const section of sections) {
-    const sectionChords = getChordsForSection(song, section);
-    const sectionJudgements = sectionChords
-      .map((c) => judgementByChordId[c.id])
-      .filter((j): j is EventJudgement => j !== undefined);
+    const sectionJudgements: EventJudgement[] = isFingerstyle
+      ? getTabEventsForSection(song, section)
+          .map((ev) => judgementByEventId[ev.id])
+          .filter((j): j is EventJudgement => j !== undefined)
+      : getChordsForSection(song, section)
+          .map((c) => judgementByEventId[c.id])
+          .filter((j): j is EventJudgement => j !== undefined);
 
     if (sectionJudgements.length === 0) {
       continue;

@@ -2,7 +2,7 @@
  * Frozen Audio Engine & Multi-Bus Mixer Contracts (Step 0)
  */
 
-import type { UkuleleVoicing } from './song';
+import type { TabEvent, UkuleleVoicing } from './song';
 
 export type InstrumentId =
   | 'acoustic_guitar'
@@ -76,6 +76,10 @@ export interface IAudioEngine {
   getAudioContextTimeSec(): number;
   /** Play a short strum preview of a ukulele voicing (for chord library & switch practice). */
   playChordPreview(voicing: UkuleleVoicing): Promise<void>;
+  /** Play a single plucked ukulele note preview (for fingerstyle practice). */
+  playNotePreview(midi: number, stringIndex?: 0 | 1 | 2 | 3): Promise<void>;
+  /** Play a single tab event preview (pluck, dyad, or strum). */
+  playTabEventPreview(event: TabEvent): Promise<void>;
   /** Play a single metronome click (for latency calibration & chord switch practice). */
   playMetronomeClick(accent?: boolean): Promise<void>;
 }

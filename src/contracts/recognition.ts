@@ -7,7 +7,7 @@
  * `autoGainControl: false`, `noiseSuppression: false`).
  */
 
-import type { TuningMode } from './song';
+import type { TabEvent, TuningMode } from './song';
 
 export type AudioCaptureMode = 'speaker' | 'headphones';
 
@@ -76,6 +76,18 @@ export interface ChordDetectionEvent {
   readonly timingOffsetMs: number;
 }
 
+export interface NoteDetectionEvent {
+  readonly songTimeSec: number;
+  readonly detectedMidi: number | null;
+  readonly detectedNoteName: string | null;
+  readonly expectedMidis: readonly number[];
+  readonly frequencyHz: number;
+  readonly clarity: number;
+  readonly isMatch: boolean;
+  readonly timingOffsetMs: number;
+  readonly centsOffset: number;
+}
+
 export interface CalibrationResult {
   readonly offsetMs: number;
   readonly samplesMs: readonly number[];
@@ -92,7 +104,9 @@ export interface IMicEngine {
   stop(): void;
   updateConfig(patch: Partial<MicConfig>): Promise<void>;
   setExpectedChord(symbol: string | null, expectedTimeSec?: number): void;
+  setExpectedTabEvent(event: TabEvent | null): void;
   onTunerReading(listener: (reading: TunerReading) => void): () => void;
   onStrumOnset(listener: (event: StrumOnsetEvent) => void): () => void;
   onChordDetected(listener: (event: ChordDetectionEvent) => void): () => void;
+  onNoteDetected(listener: (event: NoteDetectionEvent) => void): () => void;
 }

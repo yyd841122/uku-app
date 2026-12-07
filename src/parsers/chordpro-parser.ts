@@ -11,6 +11,7 @@ import {
   optimizeChordVoicings,
 } from '../data/chords-db';
 import { generateRefNotesForChords } from '../data/starter-songs';
+import { deriveBeatSyncedLyrics, deriveTabEventsFromSong } from '../data/tab-utils';
 
 const CHORD_TOKEN_RE =
   /^[A-G][#b]?(?:m|min|maj|dim|aug|sus[24]?|add\d+)?\d*(?:\/[A-G][#b]?)?$/;
@@ -323,8 +324,13 @@ export function parseChordProToUkuSong(
   });
 
   const { ukuleleRefNotes, bassNotes } = generateRefNotesForChords(chords, bpm);
+  const lyrics = deriveBeatSyncedLyrics(chords, bpm, timeSignature);
+  const cleanChords: ChordEvent[] = chords.map((ev) => ({
+    ...ev,
+    lyric: ev.lyric ? ev.lyric.replace(/\|/g, '') : undefined,
+  }));
 
-  return {
+  const baseSong: UkuSong = {
     id: songId,
     meta: {
       title: resolvedTitle,
@@ -336,16 +342,23 @@ export function parseChordProToUkuSong(
       timeSignature,
       durationSec,
       difficulty: metaOverride?.difficulty ?? 'beginner',
+      playStyle: metaOverride?.playStyle ?? 'strum',
       tags: metaOverride?.tags ?? ['ChordPro', `${resolvedKey}调`],
       source: metaOverride?.source ?? 'chordpro',
     },
     sections,
     beatGrid,
-    chords,
+    chords: cleanChords,
+    lyrics,
     tracks: {
       ukuleleRefNotes,
       bassNotes,
     },
+  };
+
+  return {
+    ...baseSong,
+    tabEvents: deriveTabEventsFromSong(baseSong),
   };
 }
 
