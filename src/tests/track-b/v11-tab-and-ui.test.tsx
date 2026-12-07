@@ -4,11 +4,28 @@ import type { EventJudgement, NoteDetectionEvent, UkuSong } from '../../contract
 import { STARTER_SONGS } from '../../data/starter-songs';
 import { MicEngine } from '../../engine/mic/mic-manager';
 import { renderHighwayFrame } from '../../engine/renderer/highway-renderer';
-import { renderTabFrame } from '../../engine/renderer/tab-renderer';
+import { PlayAlongCanvas } from '../../engine/renderer/PlayAlongCanvas';
+import {
+  computeTabScoreGeometry,
+  createTabEngraving,
+  fitTabScoreViewport,
+} from '../../engine/renderer/tab-engraving';
+import {
+  computeTabPixelsPerSec,
+  renderTabFrame,
+  resolveSongTabEvents,
+} from '../../engine/renderer/tab-renderer';
+import { getTabTheme } from '../../engine/renderer/tab-theme';
 import { ScoringEngine } from '../../engine/scoring';
 import { PlayAlongPage, findTargetTabEvent } from '../../pages/PlayAlongPage';
 import { SongsPage } from '../../pages/SongsPage';
-import { getSavedDisplayStyle, saveDisplayStyle } from '../../storage/practice-db';
+import {
+  DEFAULT_TAB_VIEW_PREFS,
+  getSavedDisplayStyle,
+  getSavedTabPrefs,
+  saveDisplayStyle,
+  saveTabPrefs,
+} from '../../storage/practice-db';
 
 interface RecordedTextCall {
   readonly text: string;
@@ -254,6 +271,7 @@ function makeFingerstyleFixture(): UkuSong {
 describe('V1.1 Track B — 4-String Tab Renderer, Lyric Lane, View Switcher & Fingerstyle UI', () => {
   beforeEach(async () => {
     await saveDisplayStyle('chord-cards');
+    await saveTabPrefs(DEFAULT_TAB_VIEW_PREFS);
     // Stub canvas 2D context for jsdom component renders
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => {
       return createMockCanvasContext().ctx;
@@ -653,5 +671,244 @@ describe('V1.1 Track B — 4-String Tab Renderer, Lyric Lane, View Switcher & Fi
     } finally {
       (window as unknown as { AudioContext?: unknown }).AudioContext = origAudioCtx;
     }
+  });
+
+  it('renderTabFrame draws inline chord diagrams, playhead pill, rhythm beams/stems, Jianpu row, and switches between Paper and Dark themes', () => {
+    const baseSong = makeFingerstyleFixture();
+    // Add beamed 8th notes + slide + strum_down to exercise full sheet-music engraving path
+    const richSong: UkuSong = {
+      ...baseSong,
+      tabEvents: [
+        {
+          id: 'ev-8a',
+          sectionId: 'sec-1',
+          bar: 1,
+          beat: 1,
+          timeSec: 0,
+          durationBeats: 0.5,
+          durationSec: 0.375,
+          notes: [{ stringIndex: 1, fret: 0, midi: 60, finger: 'p' }],
+          technique: 'strum_down',
+          chordSymbol: 'C',
+          scorable: true,
+        },
+        {
+          id: 'ev-8b',
+          sectionId: 'sec-1',
+          bar: 1,
+          beat: 1.5,
+          timeSec: 0.375,
+          durationBeats: 0.5,
+          durationSec: 0.375,
+          notes: [{ stringIndex: 2, fret: 0, midi: 64, finger: 'i' }],
+          technique: 'pluck',
+          chordSymbol: 'C',
+          scorable: true,
+        },
+        {
+          id: 'ev-slide',
+          sectionId: 'sec-1',
+          bar: 1,
+          beat: 2,
+          timeSec: 0.75,
+          durationBeats: 1,
+          durationSec: 0.75,
+          notes: [{ stringIndex: 2, fret: 2, midi: 66, finger: 'm' }],
+          technique: 'slide',
+          chordSymbol: 'C',
+          scorable: true,
+        },
+        {
+          id: 'ev-dotted',
+          sectionId: 'sec-1',
+          bar: 1,
+          beat: 3,
+          timeSec: 1.5,
+          durationBeats: 1.5,
+          durationSec: 1.125,
+          notes: [{ stringIndex: 3, fret: 3, midi: 72, finger: 'a' }],
+          technique: 'pluck',
+          chordSymbol: 'C',
+          scorable: true,
+        },
+      ],
+    };
+
+    // 1. Warm Paper theme with inline chord diagrams + Jianpu enabled
+    const paperStops: string[] = [];
+    const { ctx: paperCtx, texts: paperTexts } = createMockCanvasContext();
+    (paperCtx.createLinearGradient as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      addColorStop: vi.fn((_offset: number, color: string) => {
+        paperStops.push(color);
+      }),
+    }));
+
+    renderTabFrame(paperCtx, {
+      song: richSong,
+      currentTimeSec: 0.2,
+      width: 900,
+      height: 360,
+      loopRange: null,
+      judgements: {},
+      zoom: 1,
+      theme: 'paper',
+      showChordDiagrams: true,
+      showNumberedNotation: true,
+    });
+
+    const paperTheme = getTabTheme('paper');
+    expect(paperStops).toContain(paperTheme.paperBg);
+    expect(paperStops).toContain(paperTheme.paperBgEnd);
+
+    const paperStrings = paperTexts.map((t) => t.text);
+    expect(paperStrings).toContain('现在弹这里');
+    expect(paperStrings).toContain('C');
+    expect(paperStrings).toContain('S'); // slide connector label
+    expect(paperStrings).toContain('1'); // Jianpu degree 1 for C4 in C major
+    expect(paperStrings).toContain('3'); // Jianpu degree 3 for E4 in C major
+    // Inline chord diagram draws open-string circles & fretted dots via ctx.arc
+    const paperArcCount = (paperCtx.arc as ReturnType<typeof vi.fn>).mock.calls.length;
+    expect(paperArcCount).toBeGreaterThan(3);
+
+    // 2. Dark theme with chord diagrams hidden -> fewer arc calls & dark gradient stops
+    const darkStops: string[] = [];
+    const { ctx: darkCtx, texts: darkTexts } = createMockCanvasContext();
+    (darkCtx.createLinearGradient as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      addColorStop: vi.fn((_offset: number, color: string) => {
+        darkStops.push(color);
+      }),
+    }));
+
+    renderTabFrame(darkCtx, {
+      song: richSong,
+      currentTimeSec: 0.2,
+      width: 900,
+      height: 360,
+      loopRange: null,
+      judgements: {},
+      zoom: 1.25,
+      theme: 'dark',
+      showChordDiagrams: false,
+      showNumberedNotation: false,
+    });
+
+    const darkTheme = getTabTheme('dark');
+    expect(darkStops).toContain(darkTheme.paperBg);
+    expect(darkStops).toContain(darkTheme.paperBgEnd);
+    expect(darkTexts.map((t) => t.text)).toContain('现在弹这里');
+    expect((darkCtx.arc as ReturnType<typeof vi.fn>).mock.calls.length).toBeLessThan(
+      paperArcCount
+    );
+  });
+
+  it('PlayAlongPage renders TAB toolbar, persists zoom/theme/Jianpu/chord/fingering prefs, and collapses FingeringHintStrip', async () => {
+    const fsSong = makeFingerstyleFixture();
+
+    render(
+      <PlayAlongPage
+        song={fsSong}
+        onGoToSongs={vi.fn()}
+        onSessionSaved={vi.fn(async () => {})}
+        onPracticeChordSwitch={vi.fn()}
+      />
+    );
+
+    // TAB toolbar & FingeringHintStrip visible by default for fingerstyle song
+    const toolbar = screen.getByTestId('tab-toolbar');
+    expect(toolbar).toBeInTheDocument();
+    const container = screen.getByTestId('play-along-canvas-container');
+    expect(container).toHaveAttribute('data-tab-theme', 'paper');
+    expect(container).toHaveAttribute('data-tab-zoom', '1');
+    expect(screen.getByTestId('fingering-hint-strip')).toBeInTheDocument();
+    expect(screen.getByTestId('fingering-hint-current')).toBeInTheDocument();
+    expect(screen.getByTestId('fingering-hint-next')).toBeInTheDocument();
+
+    // Collapse & re-expand FingeringHintStrip
+    const collapseBtn = screen.getByRole('button', { name: /按弦提示：现在与下一步/ });
+    expect(collapseBtn).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(collapseBtn);
+    expect(collapseBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('fingering-hint-current')).not.toBeInTheDocument();
+    fireEvent.click(collapseBtn);
+    expect(screen.getByTestId('fingering-hint-current')).toBeInTheDocument();
+
+    // Switch Zoom to 150%, Theme to 暗夜, enable 简谱, toggle 和弦图 OFF, toggle 按弦提示 OFF
+    fireEvent.click(screen.getByRole('button', { name: '150%' }));
+    fireEvent.click(screen.getByRole('button', { name: '暗夜' }));
+    fireEvent.click(screen.getByRole('button', { name: '简谱' }));
+    fireEvent.click(screen.getByRole('button', { name: '和弦图' }));
+    fireEvent.click(screen.getByRole('button', { name: '按弦提示' }));
+
+    expect(container).toHaveAttribute('data-tab-zoom', '1.5');
+    expect(container).toHaveAttribute('data-tab-theme', 'dark');
+    expect(screen.queryByTestId('fingering-hint-strip')).not.toBeInTheDocument();
+
+    await waitFor(async () => {
+      const saved = await getSavedTabPrefs();
+      expect(saved).toEqual({
+        zoom: 1.5,
+        theme: 'dark',
+        showChordDiagrams: false,
+        showNumberedNotation: true,
+        showFingeringHints: false,
+      });
+    });
+  });
+
+  it('PlayAlongCanvas in TAB mode seeks accurately across measure gutters via engraving.timeAt', () => {
+    const fsSong = makeFingerstyleFixture();
+    const onSeek = vi.fn();
+    const width = 800;
+    const height = 360;
+
+    render(
+      <PlayAlongCanvas
+        song={fsSong}
+        getCurrentTimeSec={() => 0}
+        isPlaying={false}
+        loopRange={null}
+        judgements={{}}
+        displayStyle="tab"
+        tabZoom={1}
+        tabTheme="paper"
+        showTabChords={true}
+        showNumberedNotation={false}
+        onSeek={onSeek}
+      />
+    );
+
+    const canvas = screen.getByTestId('play-along-canvas');
+    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: width,
+      bottom: height,
+      width,
+      height,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Compute exact screen X of bar 2 downbeat (t = 3.0s), which sits after bar 1's right gutter + bar 2's left gutter
+    const engraving = createTabEngraving(fsSong, resolveSongTabEvents(fsSong), {
+      pixelsPerSec: computeTabPixelsPerSec(width, 1),
+      zoom: 1,
+    });
+    const geom = computeTabScoreGeometry(1, {
+      showChordDiagrams: true,
+      showNumberedNotation: false,
+      showLyrics: true,
+    });
+    const fit = fitTabScoreViewport(geom.virtualHeight, height);
+    const playheadX = width * 0.22;
+    const bar2ScreenX =
+      playheadX + (engraving.positionAt(3.0) - engraving.positionAt(0)) * fit.scale;
+
+    fireEvent.pointerDown(canvas, { clientX: bar2ScreenX });
+    fireEvent.pointerUp(canvas);
+
+    expect(onSeek).toHaveBeenCalledTimes(1);
+    expect(onSeek.mock.calls[0][0]).toBeCloseTo(3.0, 2);
   });
 });

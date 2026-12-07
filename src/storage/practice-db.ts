@@ -11,6 +11,8 @@ import type {
   PracticeSessionRecord,
   UkuSong,
 } from '../contracts';
+import type { TabZoomLevel } from '../engine/renderer/tab-engraving';
+import type { TabThemeId } from '../engine/renderer/tab-theme';
 
 interface UkuPracticeDBSchema extends DBSchema {
   sessions: {
@@ -233,4 +235,76 @@ export async function getSavedDisplayStyle(): Promise<DisplayStyle | null> {
   }
   const val = await db.get('settings', 'displayStyle');
   return val === 'chord-cards' || val === 'tab' ? val : null;
+}
+
+export interface TabViewPrefs {
+  readonly zoom: TabZoomLevel;
+  readonly theme: TabThemeId;
+  readonly showChordDiagrams: boolean;
+  readonly showNumberedNotation: boolean;
+  readonly showFingeringHints: boolean;
+}
+
+export const DEFAULT_TAB_VIEW_PREFS: TabViewPrefs = {
+  zoom: 1,
+  theme: 'paper',
+  showChordDiagrams: true,
+  showNumberedNotation: false,
+  showFingeringHints: true,
+};
+
+function isValidTabZoom(val: unknown): val is TabZoomLevel {
+  return val === 1 || val === 1.25 || val === 1.5 || val === 2;
+}
+
+function isValidTabTheme(val: unknown): val is TabThemeId {
+  return val === 'paper' || val === 'dark';
+}
+
+function sanitizeTabViewPrefs(
+  raw: unknown,
+  base: TabViewPrefs = DEFAULT_TAB_VIEW_PREFS
+): TabViewPrefs {
+  if (!raw || typeof raw !== 'object') {
+    return { ...base };
+  }
+  const rec = raw as Record<string, unknown>;
+  return {
+    zoom: isValidTabZoom(rec.zoom) ? rec.zoom : base.zoom,
+    theme: isValidTabTheme(rec.theme) ? rec.theme : base.theme,
+    showChordDiagrams:
+      typeof rec.showChordDiagrams === 'boolean'
+        ? rec.showChordDiagrams
+        : base.showChordDiagrams,
+    showNumberedNotation:
+      typeof rec.showNumberedNotation === 'boolean'
+        ? rec.showNumberedNotation
+        : base.showNumberedNotation,
+    showFingeringHints:
+      typeof rec.showFingeringHints === 'boolean'
+        ? rec.showFingeringHints
+        : base.showFingeringHints,
+  };
+}
+
+export async function getSavedTabPrefs(): Promise<TabViewPrefs> {
+  const db = await getDb();
+  const raw = db
+    ? await db.get('settings', 'tabViewPrefs')
+    : memSettings.get('tabViewPrefs');
+  return sanitizeTabViewPrefs(raw, DEFAULT_TAB_VIEW_PREFS);
+}
+
+export async function saveTabPrefs(
+  prefs: Partial<TabViewPrefs>
+): Promise<TabViewPrefs> {
+  const current = await getSavedTabPrefs();
+  const merged = sanitizeTabViewPrefs(prefs, current);
+  const db = await getDb();
+  if (!db) {
+    memSettings.set('tabViewPrefs', merged);
+    return merged;
+  }
+  await db.put('settings', merged, 'tabViewPrefs');
+  return merged;
 }

@@ -1,7 +1,27 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import type { DisplayStyle, EventJudgement, LoopRange, UkuSong } from '../../contracts';
-import { renderHighwayFrame, xToSongTimeSec } from './highway-renderer';
-import { renderTabFrame } from './tab-renderer';
+import { PLAYHEAD_RATIO, renderHighwayFrame, xToSongTimeSec } from './highway-renderer';
+import {
+  computeTabScoreGeometry,
+  createTabEngraving,
+  deriveJianpuEntries,
+  fitTabScoreViewport,
+  type JianpuEntry,
+  type TabEngraving,
+  type TabZoomLevel,
+} from './tab-engraving';
+import {
+  computeTabPixelsPerSec,
+  renderTabFrame,
+  resolveSongTabEvents,
+} from './tab-renderer';
+import type { TabThemeId } from './tab-theme';
 
 export interface PlayAlongCanvasProps {
   readonly song: UkuSong | null;
@@ -11,14 +31,19 @@ export interface PlayAlongCanvasProps {
   readonly judgements: Readonly<Record<string, EventJudgement>>;
   readonly displayStyle?: DisplayStyle;
   readonly waitingTabEventId?: string | null;
+  readonly tabZoom?: TabZoomLevel;
+  readonly tabTheme?: TabThemeId;
+  readonly showTabChords?: boolean;
+  readonly showNumberedNotation?: boolean;
   readonly onSeek?: (timeSec: number) => void;
   readonly className?: string;
 }
 
 /**
- * 60fps HTML5 Canvas 2D Play-Along Highway component.
+ * 60fps HTML5 Canvas 2D Play-Along Highway & Sheet-Music TAB component.
  * Reads time directly from `getCurrentTimeSec()` inside `requestAnimationFrame`
- * so zero React re-renders occur during playback.
+ * so zero React re-renders occur during playback, and memoizes TabEngraving &
+ * JianpuEntry[] per `(song, width, tabZoom)` for zero per-frame allocations.
  */
 export function PlayAlongCanvas({
   song,
@@ -28,6 +53,10 @@ export function PlayAlongCanvas({
   judgements,
   displayStyle = 'chord-cards',
   waitingTabEventId = null,
+  tabZoom = 1,
+  tabTheme = 'paper',
+  showTabChords = true,
+  showNumberedNotation = false,
   onSeek,
   className,
 }: PlayAlongCanvasProps) {
@@ -35,6 +64,35 @@ export function PlayAlongCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ width: 800, height: 240 });
   const draggingRef = useRef(false);
+
+  // Memoize resolved tab events, engraving, and Jianpu per (song, width, tabZoom)
+  const resolvedTabEvents = useMemo(
+    () => (song ? resolveSongTabEvents(song) : []),
+    [song]
+  );
+
+  const tabEngraving = useMemo<TabEngraving | null>(() => {
+    if (!song) return null;
+    return createTabEngraving(song, resolvedTabEvents, {
+      pixelsPerSec: computeTabPixelsPerSec(size.width, tabZoom),
+      zoom: tabZoom,
+    });
+  }, [song, resolvedTabEvents, size.width, tabZoom]);
+
+  const jianpuEntries = useMemo<readonly JianpuEntry[]>(() => {
+    if (!song || !showNumberedNotation) return [];
+    return deriveJianpuEntries(song, resolvedTabEvents);
+  }, [song, resolvedTabEvents, showNumberedNotation]);
+
+  const tabGeometry = useMemo(
+    () =>
+      computeTabScoreGeometry(tabZoom, {
+        showChordDiagrams: showTabChords,
+        showNumberedNotation,
+        showLyrics: true,
+      }),
+    [tabZoom, showTabChords, showNumberedNotation]
+  );
 
   // Keep latest props in refs so the rAF loop never tears down unnecessarily
   const propsRef = useRef({
@@ -44,6 +102,12 @@ export function PlayAlongCanvas({
     judgements,
     displayStyle,
     waitingTabEventId,
+    tabZoom,
+    tabTheme,
+    showTabChords,
+    showNumberedNotation,
+    tabEngraving,
+    jianpuEntries,
     size,
   });
   propsRef.current = {
@@ -53,6 +117,12 @@ export function PlayAlongCanvas({
     judgements,
     displayStyle,
     waitingTabEventId,
+    tabZoom,
+    tabTheme,
+    showTabChords,
+    showNumberedNotation,
+    tabEngraving,
+    jianpuEntries,
     size,
   };
 
@@ -96,6 +166,12 @@ export function PlayAlongCanvas({
       judgements: j,
       displayStyle: style,
       waitingTabEventId: waitingId,
+      tabZoom: zoom,
+      tabTheme: theme,
+      showTabChords: showChords,
+      showNumberedNotation: showJianpu,
+      tabEngraving: engraving,
+      jianpuEntries: jianpu,
       size: sz,
     } = propsRef.current;
 
@@ -119,6 +195,12 @@ export function PlayAlongCanvas({
         loopRange: lr,
         judgements: j,
         waitingTabEventId: waitingId,
+        zoom,
+        theme,
+        showChordDiagrams: showChords,
+        showNumberedNotation: showJianpu,
+        engraving,
+        jianpuEntries: jianpu,
       });
     } else {
       renderHighwayFrame(ctx, {
@@ -157,6 +239,12 @@ export function PlayAlongCanvas({
     judgements,
     displayStyle,
     waitingTabEventId,
+    tabZoom,
+    tabTheme,
+    showTabChords,
+    showNumberedNotation,
+    tabEngraving,
+    jianpuEntries,
     size,
     getCurrentTimeSec,
   ]);
@@ -165,12 +253,28 @@ export function PlayAlongCanvas({
     if (!onSeek || !song || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const localX = clientX - rect.left;
-    const targetSec = xToSongTimeSec(
-      localX,
-      getCurrentTimeSec(),
-      rect.width || size.width,
-      song.meta.durationSec
-    );
+    const rectWidth = rect.width || size.width;
+    const rectHeight = rect.height || size.height;
+
+    let targetSec: number;
+    if (displayStyle === 'tab' && tabEngraving) {
+      const playheadX = rectWidth * PLAYHEAD_RATIO;
+      const fit = fitTabScoreViewport(tabGeometry.virtualHeight, rectHeight);
+      const currentVirtualX = tabEngraving.positionAt(getCurrentTimeSec());
+      const targetVirtualX = currentVirtualX + (localX - playheadX) / fit.scale;
+      targetSec = Math.max(
+        0,
+        Math.min(song.meta.durationSec, tabEngraving.timeAt(targetVirtualX))
+      );
+    } else {
+      targetSec = xToSongTimeSec(
+        localX,
+        getCurrentTimeSec(),
+        rectWidth,
+        song.meta.durationSec
+      );
+    }
+
     onSeek(targetSec);
     if (!isPlaying) {
       drawFrame(targetSec);
@@ -197,6 +301,8 @@ export function PlayAlongCanvas({
       ref={containerRef}
       data-testid="play-along-canvas-container"
       data-display-style={displayStyle}
+      data-tab-theme={displayStyle === 'tab' ? tabTheme : undefined}
+      data-tab-zoom={displayStyle === 'tab' ? String(tabZoom) : undefined}
       className={
         className ??
         'relative h-64 w-full overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 shadow-inner'

@@ -1,6 +1,19 @@
 import type { LyricBeatEvent } from '../../contracts';
 import { timeToX } from './highway-renderer';
 
+export interface LyricLanePalette {
+  readonly divider?: string;
+  readonly tickActive?: string;
+  readonly tickPast?: string;
+  readonly tickUpcoming?: string;
+  readonly activePillBg?: string;
+  readonly activePillBorder?: string;
+  readonly activeProgressBar?: string;
+  readonly textActive?: string;
+  readonly textPast?: string;
+  readonly textUpcoming?: string;
+}
+
 export interface LyricLaneRenderOptions {
   readonly lyrics: readonly LyricBeatEvent[];
   readonly currentTimeSec: number;
@@ -10,7 +23,24 @@ export interface LyricLaneRenderOptions {
   readonly windowStart: number;
   readonly windowEnd: number;
   readonly leftClipX?: number;
+  /** Optional custom time -> X coordinate mapper (e.g. guttered TAB engraving). */
+  readonly timeToXFn?: (sec: number) => number;
+  /** Optional palette overrides for warm paper / dark sheet-music themes. */
+  readonly palette?: LyricLanePalette;
 }
+
+const DEFAULT_LYRIC_PALETTE: Required<LyricLanePalette> = {
+  divider: 'rgba(148, 163, 184, 0.16)',
+  tickActive: 'rgba(251, 191, 36, 0.85)',
+  tickPast: 'rgba(100, 116, 139, 0.35)',
+  tickUpcoming: 'rgba(148, 163, 184, 0.45)',
+  activePillBg: 'rgba(245, 158, 11, 0.22)',
+  activePillBorder: 'rgba(56, 189, 248, 0.75)',
+  activeProgressBar: '#fbbf24',
+  textActive: '#fef3c7',
+  textPast: '#64748b',
+  textUpcoming: '#e2e8f0',
+};
 
 function drawPillRect(
   ctx: CanvasRenderingContext2D,
@@ -56,14 +86,22 @@ export function renderBeatSyncedLyricLane(
     windowStart,
     windowEnd,
     leftClipX = 0,
+    timeToXFn,
+    palette,
   } = options;
 
   if (lyrics.length === 0 || width <= 0 || laneH <= 0) return;
 
+  const colors: Required<LyricLanePalette> = palette
+    ? { ...DEFAULT_LYRIC_PALETTE, ...palette }
+    : DEFAULT_LYRIC_PALETTE;
+  const mapTimeToX = (sec: number) =>
+    timeToXFn ? timeToXFn(sec) : timeToX(sec, currentTimeSec, width);
+
   ctx.save();
 
   // Subtle top divider separating lyric lane from staff/strum lane
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+  ctx.strokeStyle = colors.divider;
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(leftClipX, laneY);
@@ -88,7 +126,7 @@ export function renderBeatSyncedLyricLane(
     if (!ev.text) continue;
     const evEnd = ev.timeSec + Math.max(0.05, ev.durationSec);
     if (evEnd < windowStart - 0.5 || ev.timeSec > windowEnd + 0.5) continue;
-    const x = timeToX(ev.timeSec, currentTimeSec, width);
+    const x = mapTimeToX(ev.timeSec);
     visible.push({ ev, x, evEnd });
   }
 
@@ -107,10 +145,10 @@ export function renderBeatSyncedLyricLane(
 
     // 1. Beat anchor tick connecting lyric token to beat grid above
     ctx.strokeStyle = isActive
-      ? 'rgba(251, 191, 36, 0.85)'
+      ? colors.tickActive
       : isPast
-        ? 'rgba(100, 116, 139, 0.35)'
-        : 'rgba(148, 163, 184, 0.45)';
+        ? colors.tickPast
+        : colors.tickUpcoming;
     ctx.lineWidth = isActive ? 1.5 : 1;
     ctx.beginPath();
     ctx.moveTo(x, laneY);
@@ -133,9 +171,9 @@ export function renderBeatSyncedLyricLane(
     // 3. Active singing beat highlight pill + intra-beat progress underline
     if (isActive) {
       drawPillRect(ctx, drawX - 2, pillY, pillW, pillH, 6);
-      ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
+      ctx.fillStyle = colors.activePillBg;
       ctx.fill();
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
+      ctx.strokeStyle = colors.activePillBorder;
       ctx.lineWidth = 1.2;
       ctx.stroke();
 
@@ -144,7 +182,7 @@ export function renderBeatSyncedLyricLane(
         Math.min(1, (currentTimeSec - ev.timeSec) / Math.max(0.05, ev.durationSec))
       );
       const barW = Math.max(4, (pillW - 8) * progress);
-      ctx.fillStyle = '#fbbf24';
+      ctx.fillStyle = colors.activeProgressBar;
       ctx.fillRect(drawX + 2, pillY + pillH - 3, barW, 2);
     }
 
@@ -154,7 +192,11 @@ export function renderBeatSyncedLyricLane(
     ctx.rect(drawX - 2, laneY, pillW + 2, laneH);
     ctx.clip();
 
-    ctx.fillStyle = isActive ? '#fef3c7' : isPast ? '#64748b' : '#e2e8f0';
+    ctx.fillStyle = isActive
+      ? colors.textActive
+      : isPast
+        ? colors.textPast
+        : colors.textUpcoming;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.fillText(ev.text, drawX + (isActive ? padX - 2 : 2), centerY);

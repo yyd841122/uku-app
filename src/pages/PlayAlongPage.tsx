@@ -34,17 +34,24 @@ import type {
 import { getSongLyrics, getSongTabEvents } from '../data/tab-utils';
 import { useAudioEngine } from '../engine/audio/useAudioEngine';
 import { PlayAlongCanvas } from '../engine/renderer/PlayAlongCanvas';
+import { TAB_ZOOM_LEVELS, type TabZoomLevel } from '../engine/renderer/tab-engraving';
+import type { TabThemeId } from '../engine/renderer/tab-theme';
 import { useMicEngine } from '../engine/mic';
 import { ScoringEngine } from '../engine/scoring';
 import {
+  DEFAULT_TAB_VIEW_PREFS,
   getCalibrationOffsetMs,
   getSavedDisplayStyle,
   getSavedMicConfig,
+  getSavedTabPrefs,
   saveCalibrationResult,
   saveDisplayStyle,
   saveMicConfig,
   savePracticeSession,
+  saveTabPrefs,
+  type TabViewPrefs,
 } from '../storage/practice-db';
+import { FingeringHintStrip } from '../components/FingeringHintStrip';
 import { LatencyCalibrationModal } from '../components/LatencyCalibrationModal';
 import { PracticeReportModal } from '../components/PracticeReportModal';
 
@@ -129,6 +136,9 @@ export function PlayAlongPage({
   const [displayStyle, setDisplayStyle] = useState<DisplayStyle>(
     song?.meta.playStyle === 'fingerstyle' ? 'tab' : 'chord-cards'
   );
+  const [tabPrefs, setTabPrefs] = useState<TabViewPrefs>(DEFAULT_TAB_VIEW_PREFS);
+  const tabPrefsRef = useRef<TabViewPrefs>(DEFAULT_TAB_VIEW_PREFS);
+  tabPrefsRef.current = tabPrefs;
   const [fingerstyleMode, setFingerstyleMode] = useState<'play-along' | 'wait-for-note'>(
     'play-along'
   );
@@ -163,20 +173,22 @@ export function PlayAlongPage({
     return fallback;
   }, [song]);
 
-  // Load persisted calibration offset, saved micConfig, and saved displayStyle on mount
+  // Load persisted calibration offset, saved micConfig, saved displayStyle, and saved tabPrefs on mount
   useEffect(() => {
     let cancelled = false;
     void Promise.all([
       getCalibrationOffsetMs(),
       getSavedMicConfig(),
       getSavedDisplayStyle(),
-    ]).then(([offset, savedMic, savedStyle]) => {
+      getSavedTabPrefs(),
+    ]).then(([offset, savedMic, savedStyle, savedTabPrefs]) => {
       if (!cancelled) {
         setCalibrationOffsetMs(offset);
         void mic.updateConfig({
           ...(savedMic ?? {}),
           calibrationOffsetMs: offset,
         });
+        setTabPrefs(savedTabPrefs);
         if (savedStyle) {
           savedDisplayStyleRef.current = savedStyle;
           if (song?.meta.playStyle !== 'fingerstyle') {
@@ -212,6 +224,13 @@ export function PlayAlongPage({
     setDisplayStyle(nextStyle);
     savedDisplayStyleRef.current = nextStyle;
     void saveDisplayStyle(nextStyle);
+  }, []);
+
+  const handleUpdateTabPrefs = useCallback((patch: Partial<TabViewPrefs>) => {
+    const next: TabViewPrefs = { ...tabPrefsRef.current, ...patch };
+    tabPrefsRef.current = next;
+    setTabPrefs(next);
+    void saveTabPrefs(next);
   }, []);
 
   // Keep live playback status in a ref so mic listeners never read a stale closure
@@ -924,7 +943,118 @@ export function PlayAlongPage({
         </div>
       )}
 
-      {/* 60fps Play-Along Canvas (Chord Card Flow or 4-String Tab) */}
+      {/* Compact Single-Row Sheet-Music TAB Toolbar */}
+      {displayStyle === 'tab' && (
+        <div
+          data-testid="tab-toolbar"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-slate-900/90 px-3.5 py-2 text-xs"
+        >
+          {/* Zoom Controls (100% / 125% / 150% / 200%) */}
+          <div className="flex items-center gap-1.5" role="group" aria-label="四线谱缩放">
+            <span className="text-slate-400">缩放：</span>
+            <div className="inline-flex rounded-lg border border-slate-700/80 bg-slate-950 p-0.5">
+              {TAB_ZOOM_LEVELS.map((z: TabZoomLevel) => (
+                <button
+                  key={z}
+                  type="button"
+                  aria-pressed={tabPrefs.zoom === z}
+                  onClick={() => handleUpdateTabPrefs({ zoom: z })}
+                  className={`rounded-md px-2 py-1 font-mono text-[11px] font-semibold transition ${
+                    tabPrefs.zoom === z
+                      ? 'bg-sky-400 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {Math.round(z * 100)}%
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Theme Toggle (纸谱 / 暗夜) */}
+          <div className="flex items-center gap-1.5" role="group" aria-label="四线谱主题">
+            <span className="text-slate-400">主题：</span>
+            <div className="inline-flex rounded-lg border border-slate-700/80 bg-slate-950 p-0.5">
+              {(
+                [
+                  { id: 'paper', label: '纸谱' },
+                  { id: 'dark', label: '暗夜' },
+                ] as readonly { id: TabThemeId; label: string }[]
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={tabPrefs.theme === opt.id}
+                  onClick={() => handleUpdateTabPrefs({ theme: opt.id })}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                    tabPrefs.theme === opt.id
+                      ? opt.id === 'paper'
+                        ? 'bg-amber-200 text-amber-950'
+                        : 'bg-sky-400 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Feature Toggles (和弦图, 简谱, 按弦提示) */}
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="四线谱显示选项">
+            <button
+              type="button"
+              aria-pressed={tabPrefs.showChordDiagrams}
+              onClick={() =>
+                handleUpdateTabPrefs({
+                  showChordDiagrams: !tabPrefs.showChordDiagrams,
+                })
+              }
+              className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                tabPrefs.showChordDiagrams
+                  ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+                  : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              和弦图
+            </button>
+            <button
+              type="button"
+              aria-pressed={tabPrefs.showNumberedNotation}
+              onClick={() =>
+                handleUpdateTabPrefs({
+                  showNumberedNotation: !tabPrefs.showNumberedNotation,
+                })
+              }
+              className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                tabPrefs.showNumberedNotation
+                  ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+                  : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              简谱
+            </button>
+            <button
+              type="button"
+              aria-pressed={tabPrefs.showFingeringHints}
+              onClick={() =>
+                handleUpdateTabPrefs({
+                  showFingeringHints: !tabPrefs.showFingeringHints,
+                })
+              }
+              className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                tabPrefs.showFingeringHints
+                  ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+                  : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              按弦提示
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 60fps Play-Along Canvas (Chord Card Flow or Sheet-Music 4-String Tab) */}
       <PlayAlongCanvas
         song={song}
         getCurrentTimeSec={audio.getCurrentTimeSec}
@@ -933,9 +1063,31 @@ export function PlayAlongPage({
         judgements={judgements}
         displayStyle={displayStyle}
         waitingTabEventId={waitingTabEvent?.id ?? null}
+        tabZoom={tabPrefs.zoom}
+        tabTheme={tabPrefs.theme}
+        showTabChords={tabPrefs.showChordDiagrams}
+        showNumberedNotation={tabPrefs.showNumberedNotation}
         onSeek={audio.seek}
-        className="h-64 w-full rounded-2xl border border-slate-800 bg-slate-900 sm:h-72"
+        className={
+          displayStyle === 'tab'
+            ? `h-72 w-full rounded-2xl border sm:h-80 md:h-[360px] ${
+                tabPrefs.theme === 'paper'
+                  ? 'border-amber-200/80 bg-[#fffaf1]'
+                  : 'border-slate-800 bg-slate-950'
+              }`
+            : 'h-64 w-full rounded-2xl border border-slate-800 bg-slate-900 sm:h-72'
+        }
       />
+
+      {/* Collapsible Fingering Hint Strip (Current + Next Action) */}
+      {displayStyle === 'tab' && tabPrefs.showFingeringHints && (
+        <FingeringHintStrip
+          song={song}
+          currentTimeSec={nowSec}
+          theme={tabPrefs.theme}
+          waitingTabEventId={waitingTabEvent?.id ?? null}
+        />
+      )}
 
       {/* Active-Beat Karaoke Indicator (mobile-friendly bar/beat + lyric readout) */}
       <div
