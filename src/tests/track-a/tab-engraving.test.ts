@@ -354,8 +354,18 @@ describe('Track A — Sheet-Music TAB Theme, Engraving Engine & Prefs', () => {
       expect(bDouble.kind).toBe('brush');
       expect(bDouble.direction).toBe('up');
       expect(bDouble.offsetX).toBeGreaterThan(bSingle.offsetX);
-      expect(bSingle.x).toBeCloseTo(eng.eventMap['strum-single']!.x - bSingle.offsetX, 5);
-      expect(bDouble.x).toBeCloseTo(eng.eventMap['strum-double']!.x - bDouble.offsetX, 5);
+      // Brush/arpeggio arrows sit cleanly to the RIGHT (after) fret digits
+      const evSingle = eng.eventMap['strum-single']!;
+      const evDouble = eng.eventMap['strum-double']!;
+      const evArp = eng.eventMap['arp-1']!;
+      expect(bSingle.x).toBeGreaterThan(evSingle.x);
+      expect(bDouble.x).toBeGreaterThan(evDouble.x);
+      expect(bArp.x).toBeGreaterThan(evArp.x);
+      expect(bSingle.x).toBeCloseTo(evSingle.x + bSingle.offsetX, 5);
+      expect(bDouble.x).toBeCloseTo(evDouble.x + bDouble.offsetX, 5);
+      // Stays cleanly inside bar rightMargin and before adjacent note
+      expect(bSingle.x).toBeLessThan(evDouble.x);
+      expect(bDouble.x).toBeLessThan(eng.measures[0]!.right);
 
       expect(bArp.kind).toBe('arpeggio');
 

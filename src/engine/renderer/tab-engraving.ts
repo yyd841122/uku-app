@@ -256,9 +256,9 @@ export interface TabRestMarker {
 export interface TabBrushMarker {
   readonly eventId: string;
   readonly bar: number;
-  /** X coordinate to draw the brush/arpeggio glyph (already offset left of fret digits). */
+  /** X coordinate to draw the brush/arpeggio glyph (already offset right of fret digits). */
   readonly x: number;
-  /** Clearance offset in virtual px from event center X. */
+  /** Clearance offset in virtual px to the right of event center X. */
   readonly offsetX: number;
   readonly kind: 'brush' | 'arpeggio';
   readonly direction: 'down' | 'up';
@@ -779,9 +779,10 @@ export function createTabEngraving(
     }
   }
 
-  // Build Brush & Arpeggio Markers
+  // Build Brush & Arpeggio Markers (placed to the RIGHT / after fret digits)
   const brushes: TabBrushMarker[] = [];
-  for (const ev of events) {
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i]!;
     const tech = ev.event.technique;
     const notes = ev.event.notes;
     if (notes.length === 0) continue;
@@ -806,11 +807,25 @@ export function createTabEngraving(
     const topRow = Math.min(...rows) as 0 | 1 | 2 | 3;
     const bottomRow = Math.max(...rows) as 0 | 1 | 2 | 3;
 
+    // Keep brush cleanly to the right of fret digits while respecting bar rightMargin & next note
+    const measure = measures[ev.measureIndex]!;
+    const hasDoubleDigit = notes.some((n) => n.fret >= 10);
+    const minClearance = (hasDoubleDigit ? 15 : 11) * zoom;
+    const maxBarX = measure.right - 4 * zoom;
+    const nextEv = i + 1 < events.length && events[i + 1]!.bar === ev.bar ? events[i + 1] : undefined;
+    const nextClearLeft = nextEv
+      ? nextEv.x - (nextEv.event.notes.some((n) => n.fret >= 10) ? 13 : 9) * zoom
+      : maxBarX;
+    const maxAllowedX = Math.min(maxBarX, nextClearLeft);
+    const rawTargetX = ev.x + ev.brushOffset;
+    const brushX = Math.max(ev.x + minClearance, Math.min(rawTargetX, maxAllowedX));
+    const effectiveOffset = brushX - ev.x;
+
     brushes.push({
       eventId: ev.id,
       bar: ev.bar,
-      x: ev.x - ev.brushOffset,
-      offsetX: ev.brushOffset,
+      x: brushX,
+      offsetX: effectiveOffset,
       kind,
       direction,
       topRow,

@@ -719,7 +719,7 @@ export function renderTabFrame(
     );
   }
 
-  // 9. Brush & Arpeggio Arrows (offset left of fret digits using brushOffset)
+  // 9. Brush & Arpeggio Arrows (offset right of fret digits using brushOffset)
   for (const brush of engraving.brushes) {
     const bx = toScreenX(brush.x);
     if (bx < gutterW - 14 || bx > width + 14) continue;
