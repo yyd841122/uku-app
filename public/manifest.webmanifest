@@ -1,0 +1,11 @@
+{
+  "name": "UkuPlay — 尤克里里弹唱练琴助手",
+  "short_name": "UkuPlay",
+  "description": "尤克里里弹唱流水滚动谱、多乐器分轨伴奏、实时麦克风评分与弱项段落强化",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "orientation": "any",
+  "icons": []
+}
