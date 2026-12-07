@@ -24,3 +24,8 @@ pnpm-debug.log*
 
 # Test coverage
 coverage/
+
+# Python AI Sidecar runtime/venv artifacts
+__pycache__/
+*.py[cod]
+ai-worker/.venv/

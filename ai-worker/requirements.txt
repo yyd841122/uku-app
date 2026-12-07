@@ -1,0 +1,17 @@
+# Core HTTP Sidecar
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+
+# Audio Decode & DSP
+numpy>=1.26.0
+scipy>=1.13.0
+librosa>=0.10.2
+soundfile>=0.12.1
+imageio-ffmpeg>=0.5.1
+
+# GPU Stem Separation & MIR (install PyTorch CUDA first via setup.sh)
+demucs>=4.0.1
+beat-this>=0.1.0
+basic-pitch>=0.3.2
+faster-whisper>=1.1.0

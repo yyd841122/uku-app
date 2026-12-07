@@ -5,6 +5,7 @@
 
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type {
+  AudioStemRole,
   CalibrationResult,
   DisplayStyle,
   MicConfig,
@@ -31,15 +32,20 @@ interface UkuPracticeDBSchema extends DBSchema {
     key: string;
     value: unknown;
   };
+  audioBlobs: {
+    key: string;
+    value: Blob;
+  };
 }
 
 const DB_NAME = 'ukuplay-practice-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 // In-memory fallback store
 const memSessions = new Map<string, PracticeSessionRecord>();
 const memSongs = new Map<string, UkuSong>();
 const memSettings = new Map<string, unknown>();
+const memAudioBlobs = new Map<string, Blob>();
 
 let dbPromise: Promise<IDBPDatabase<UkuPracticeDBSchema> | null> | null = null;
 
@@ -60,6 +66,9 @@ async function getDb(): Promise<IDBPDatabase<UkuPracticeDBSchema> | null> {
         }
         if (!db.objectStoreNames.contains('settings')) {
           db.createObjectStore('settings');
+        }
+        if (!db.objectStoreNames.contains('audioBlobs')) {
+          db.createObjectStore('audioBlobs');
         }
       },
     }).catch(() => null);
@@ -159,9 +168,77 @@ export async function deleteCustomSong(songId: string): Promise<void> {
   const db = await getDb();
   if (!db) {
     memSongs.delete(songId);
+    await deleteSongAudioStems(songId);
     return;
   }
   await db.delete('songs', songId);
+  await deleteSongAudioStems(songId);
+}
+
+const ALL_AUDIO_STEM_ROLES: readonly AudioStemRole[] = [
+  'original',
+  'vocals',
+  'accompaniment',
+  'drums',
+  'bass',
+];
+
+export function audioStemBlobKey(songId: string, stem: AudioStemRole): string {
+  return `${songId}:${stem}`;
+}
+
+export async function saveSongAudioStem(
+  songId: string,
+  stem: AudioStemRole,
+  blob: Blob
+): Promise<string> {
+  const key = audioStemBlobKey(songId, stem);
+  const db = await getDb();
+  if (!db) {
+    memAudioBlobs.set(key, blob);
+    return key;
+  }
+  await db.put('audioBlobs', blob, key);
+  return key;
+}
+
+export async function getSongAudioStem(
+  songId: string,
+  stem: AudioStemRole
+): Promise<Blob | null> {
+  const key = audioStemBlobKey(songId, stem);
+  const db = await getDb();
+  if (!db) {
+    return memAudioBlobs.get(key) ?? null;
+  }
+  const val = await db.get('audioBlobs', key);
+  return val ?? null;
+}
+
+export async function getAllSongAudioStems(
+  songId: string
+): Promise<Partial<Record<AudioStemRole, Blob>>> {
+  const result: Partial<Record<AudioStemRole, Blob>> = {};
+  for (const stem of ALL_AUDIO_STEM_ROLES) {
+    const blob = await getSongAudioStem(songId, stem);
+    if (blob) {
+      result[stem] = blob;
+    }
+  }
+  return result;
+}
+
+export async function deleteSongAudioStems(songId: string): Promise<void> {
+  const keys = ALL_AUDIO_STEM_ROLES.map((stem) => audioStemBlobKey(songId, stem));
+  const db = await getDb();
+  if (!db) {
+    for (const key of keys) {
+      memAudioBlobs.delete(key);
+    }
+    return;
+  }
+  const tx = db.transaction('audioBlobs', 'readwrite');
+  await Promise.all([...keys.map((k) => tx.store.delete(k)), tx.done]);
 }
 
 export async function saveCalibrationResult(

@@ -695,6 +695,14 @@ export function PlayAlongPage({
 
   const isPlaying = audio.state.status === 'playing';
   const { mixer } = audio.state;
+  const hasAudioStems = Boolean(
+    song.tracks.audioStems &&
+      (song.tracks.audioStems.originalKey ||
+        song.tracks.audioStems.vocalsKey ||
+        song.tracks.audioStems.accompanimentKey ||
+        song.tracks.audioStems.drumsKey ||
+        song.tracks.audioStems.bassKey)
+  );
 
   // Active-beat karaoke indicator data
   const nowSec = audio.state.currentTimeSec;
@@ -1294,7 +1302,180 @@ export function PlayAlongPage({
         )}
       </div>
 
-      {/* Multi-Bus Audio Mixer Console */}
+      {/* Multi-Bus / 5-Stem Audio Mixer Console */}
+      {hasAudioStems ? (
+        <div
+          data-testid="multi-stem-mixer"
+          className="space-y-3 rounded-2xl border border-sky-500/30 bg-slate-900/85 p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold text-sky-200">
+              AI 5 轨音频调音台（实时静音 / 独立音量）
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                aria-pressed={mixer.synthGuideEnabled !== false}
+                onClick={() =>
+                  audio.updateMixer({
+                    synthGuideEnabled: mixer.synthGuideEnabled === false,
+                  })
+                }
+                className={`rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                  mixer.synthGuideEnabled !== false
+                    ? 'bg-sky-500/20 text-sky-300'
+                    : 'bg-slate-800 text-slate-400'
+                }`}
+              >
+                合成示范 {mixer.synthGuideEnabled !== false ? '开' : '关'}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  audio.updateMixer({ metronomeEnabled: !mixer.metronomeEnabled })
+                }
+                className={`rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                  mixer.metronomeEnabled
+                    ? 'bg-amber-500/20 text-amber-300'
+                    : 'bg-slate-800 text-slate-400'
+                }`}
+              >
+                节拍器 {mixer.metronomeEnabled ? '开' : '关'}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            {(
+              [
+                {
+                  key: 'original',
+                  label: '原曲',
+                  enabled: mixer.originalEnabled,
+                  volume: mixer.originalVolume,
+                  onToggle: () =>
+                    audio.updateMixer({ originalEnabled: !mixer.originalEnabled }),
+                  onVolume: (v: number) => audio.updateMixer({ originalVolume: v }),
+                },
+                {
+                  key: 'vocals',
+                  label: '人声',
+                  enabled: mixer.vocalsEnabled ?? true,
+                  volume: mixer.vocalsVolume ?? 0.85,
+                  onToggle: () =>
+                    audio.updateMixer({ vocalsEnabled: !(mixer.vocalsEnabled ?? true) }),
+                  onVolume: (v: number) => audio.updateMixer({ vocalsVolume: v }),
+                },
+                {
+                  key: 'accompaniment',
+                  label: '伴奏',
+                  enabled: mixer.accompanimentEnabled,
+                  volume: mixer.accompanimentVolume,
+                  onToggle: () =>
+                    audio.updateMixer({
+                      accompanimentEnabled: !mixer.accompanimentEnabled,
+                    }),
+                  onVolume: (v: number) => audio.updateMixer({ accompanimentVolume: v }),
+                },
+                {
+                  key: 'drums',
+                  label: '鼓组',
+                  enabled: mixer.drumsEnabled ?? true,
+                  volume: mixer.drumsVolume ?? 0.8,
+                  onToggle: () =>
+                    audio.updateMixer({ drumsEnabled: !(mixer.drumsEnabled ?? true) }),
+                  onVolume: (v: number) => audio.updateMixer({ drumsVolume: v }),
+                },
+                {
+                  key: 'bass',
+                  label: '贝斯',
+                  enabled: mixer.bassEnabled ?? true,
+                  volume: mixer.bassVolume ?? 0.8,
+                  onToggle: () =>
+                    audio.updateMixer({ bassEnabled: !(mixer.bassEnabled ?? true) }),
+                  onVolume: (v: number) => audio.updateMixer({ bassVolume: v }),
+                },
+              ] as const
+            ).map((stem) => (
+              <div
+                key={stem.key}
+                className="rounded-xl border border-slate-800 bg-slate-950/65 p-3"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-bold text-slate-200">{stem.label}</span>
+                  <button
+                    type="button"
+                    aria-label={`${stem.label}开关`}
+                    aria-pressed={stem.enabled}
+                    onClick={stem.onToggle}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold ${
+                      stem.enabled
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-slate-800 text-slate-500'
+                    }`}
+                  >
+                    {stem.enabled ? (
+                      <>
+                        <Volume2 className="h-3 w-3" /> 开
+                      </>
+                    ) : (
+                      <>
+                        <VolumeX className="h-3 w-3" /> 静音
+                      </>
+                    )}
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={stem.volume}
+                  onChange={(e) => stem.onVolume(Number(e.target.value))}
+                  aria-label={`${stem.label}音量`}
+                  className="mt-2.5 w-full accent-sky-400"
+                />
+              </div>
+            ))}
+          </div>
+
+          {/* Pitch-preserved Speed Row */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 px-3.5 py-2.5">
+            <span className="text-xs font-bold text-slate-200">
+              变速不变调{' '}
+              <span className="font-mono text-amber-300">
+                {audio.state.playbackRate.toFixed(2)}x
+              </span>
+            </span>
+            <input
+              type="range"
+              min={0.5}
+              max={1.25}
+              step={0.05}
+              value={audio.state.playbackRate}
+              onChange={(e) => audio.setPlaybackRate(Number(e.target.value))}
+              aria-label="播放倍速"
+              className="w-40 accent-amber-500 sm:w-56"
+            />
+            <div className="flex gap-1">
+              {[0.5, 0.75, 1.0, 1.25].map((rate) => (
+                <button
+                  key={rate}
+                  type="button"
+                  onClick={() => audio.setPlaybackRate(rate)}
+                  className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-semibold ${
+                    Math.abs(audio.state.playbackRate - rate) < 0.01
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {rate}x
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : (
       <div className="grid gap-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-4 md:grid-cols-3">
         {/* Bus 1: Original Demo */}
         <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
@@ -1443,6 +1624,7 @@ export function PlayAlongPage({
           </div>
         </div>
       </div>
+      )}
 
       {/* Latency Calibration Wizard Modal */}
       <LatencyCalibrationModal

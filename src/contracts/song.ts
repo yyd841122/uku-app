@@ -158,12 +158,25 @@ export interface SongMeta {
   readonly difficulty: DifficultyLevel;
   readonly playStyle?: PlayStyle;
   readonly tags?: readonly string[];
-  readonly source: 'builtin' | 'chordpro' | 'custom';
+  readonly source: 'builtin' | 'chordpro' | 'custom' | 'audio-ai';
 }
 
 export interface SongAudioStems {
   readonly originalUrl?: string;
   readonly accompanimentUrl?: string;
+  readonly originalKey?: string;
+  readonly vocalsKey?: string;
+  readonly accompanimentKey?: string;
+  readonly drumsKey?: string;
+  readonly bassKey?: string;
+}
+
+export interface SongAiMeta {
+  readonly engine: 'sidecar' | 'browser';
+  readonly stemsSeparated: boolean;
+  readonly lyricsAligned: boolean;
+  readonly suggestedCapo: number;
+  readonly enginesUsed: readonly string[];
 }
 
 export interface SongTracks {
@@ -180,6 +193,7 @@ export interface UkuSong {
   readonly chords: readonly ChordEvent[];
   readonly lyrics?: readonly LyricBeatEvent[];
   readonly tabEvents?: readonly TabEvent[];
+  readonly aiMeta?: SongAiMeta;
   readonly tracks: SongTracks;
 }
 

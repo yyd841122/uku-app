@@ -21,6 +21,14 @@ export interface MixerState {
   readonly metronomeEnabled: boolean;
   /** Normalized volume in [0, 1]. */
   readonly metronomeVolume: number;
+  /** V2.0 multi-stem playback controls (optional/defaulted for backwards compatibility). */
+  readonly vocalsEnabled?: boolean;
+  readonly vocalsVolume?: number;
+  readonly drumsEnabled?: boolean;
+  readonly drumsVolume?: number;
+  readonly bassEnabled?: boolean;
+  readonly bassVolume?: number;
+  readonly synthGuideEnabled?: boolean;
 }
 
 export const DEFAULT_MIXER_STATE: Readonly<MixerState> = {
@@ -31,6 +39,13 @@ export const DEFAULT_MIXER_STATE: Readonly<MixerState> = {
   accompanimentInstrument: 'acoustic_guitar',
   metronomeEnabled: false,
   metronomeVolume: 0.6,
+  vocalsEnabled: true,
+  vocalsVolume: 0.85,
+  drumsEnabled: true,
+  drumsVolume: 0.8,
+  bassEnabled: true,
+  bassVolume: 0.8,
+  synthGuideEnabled: true,
 };
 
 export interface LoopRange {

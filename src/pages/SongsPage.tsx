@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  AudioWaveform,
   FileText,
   Globe,
   Music,
@@ -10,6 +11,7 @@ import {
   Trash2,
   Trophy,
 } from 'lucide-react';
+import { AudioUploadPanel } from '../components/AudioUploadPanel';
 import type { SongSearchResult, UkuSong } from '../contracts';
 import { parseChordProToUkuSong } from '../parsers/chordpro-parser';
 import { searchSongs } from '../parsers/song-search';
@@ -55,6 +57,7 @@ export function SongsPage({
   const [styleFilter, setStyleFilter] = useState<'all' | 'strum' | 'fingerstyle'>('all');
   const [results, setResults] = useState<SongSearchResult[]>([]);
   const [showImporter, setShowImporter] = useState(false);
+  const [showAudioUploader, setShowAudioUploader] = useState(false);
 
   const [chordProText, setChordProText] = useState('');
   const [customTitle, setCustomTitle] = useState('');
@@ -155,14 +158,30 @@ export function SongsPage({
               浏览内置弹唱曲库，或粘贴 ChordPro / 歌词和弦文本，一键生成可跟弹流水谱。
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowImporter((v) => !v)}
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-amber-500/20 hover:bg-amber-400"
-          >
-            <Plus className="h-4 w-4" />
-            {showImporter ? '收起成谱面板' : '粘贴 ChordPro 一键成谱'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setShowAudioUploader((v) => !v);
+                setShowImporter(false);
+              }}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-sky-500/20 hover:bg-sky-400"
+            >
+              <AudioWaveform className="h-4 w-4" />
+              {showAudioUploader ? '收起音频扒谱' : '上传音频 AI 扒谱'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowImporter((v) => !v);
+                setShowAudioUploader(false);
+              }}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-amber-500/20 hover:bg-amber-400"
+            >
+              <Plus className="h-4 w-4" />
+              {showImporter ? '收起成谱面板' : '粘贴 ChordPro 一键成谱'}
+            </button>
+          </div>
         </div>
 
         <div className="relative mt-4">
@@ -211,6 +230,18 @@ export function SongsPage({
           })}
         </div>
       </div>
+
+      {/* Local Audio Upload -> AI Transcription Panel */}
+      {showAudioUploader && (
+        <AudioUploadPanel
+          onSongReady={async (aiSong) => {
+            await onImportCustomSong(aiSong);
+            setShowAudioUploader(false);
+            onSelectSong(aiSong);
+          }}
+          onCancel={() => setShowAudioUploader(false)}
+        />
+      )}
 
       {/* ChordPro Importer Panel */}
       {showImporter && (
@@ -386,6 +417,14 @@ export function SongsPage({
             const mastery = masteryMap[song.id];
             const diff = DIFFICULTY_LABEL[song.meta.difficulty] ?? DIFFICULTY_LABEL.beginner;
             const isCustom = song.meta.source !== 'builtin';
+            const isAudioAi = song.meta.source === 'audio-ai';
+            const hasSeparatedStems = Boolean(
+              song.aiMeta?.stemsSeparated ||
+                song.tracks.audioStems?.vocalsKey ||
+                song.tracks.audioStems?.accompanimentKey ||
+                song.tracks.audioStems?.drumsKey ||
+                song.tracks.audioStems?.bassKey
+            );
             const isFingerstyle = song.meta.playStyle === 'fingerstyle';
 
             return (
@@ -429,9 +468,20 @@ export function SongsPage({
                     <span className="rounded-md bg-slate-800 px-2 py-0.5 font-mono">
                       {song.meta.timeSignature.beatsPerBar}/{song.meta.timeSignature.beatUnit}
                     </span>
-                    {isCustom && (
-                      <span className="rounded-md bg-amber-500/15 px-2 py-0.5 text-amber-300">
-                        自建谱
+                    {isAudioAi ? (
+                      <span className="rounded-md bg-sky-500/20 px-2 py-0.5 font-semibold text-sky-300">
+                        AI 扒谱
+                      </span>
+                    ) : (
+                      isCustom && (
+                        <span className="rounded-md bg-amber-500/15 px-2 py-0.5 text-amber-300">
+                          自建谱
+                        </span>
+                      )
+                    )}
+                    {hasSeparatedStems && (
+                      <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 font-semibold text-emerald-300">
+                        含分轨
                       </span>
                     )}
                   </div>
