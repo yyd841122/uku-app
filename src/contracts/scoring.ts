@@ -31,6 +31,15 @@ export interface EventJudgement {
   readonly evaluatedAtSec: number;
 }
 
+export interface GradeCounts {
+  readonly perfect: number;
+  readonly good: number;
+  readonly early: number;
+  readonly late: number;
+  readonly wrong: number;
+  readonly miss: number;
+}
+
 export interface SectionScore {
   readonly sectionId: string;
   readonly sectionName: string;
@@ -46,6 +55,16 @@ export interface SectionScore {
   readonly overallScore: number;
   readonly maxConsecutiveErrors: number;
   readonly isWeakSpot: boolean;
+  /** Number of non-miss events (played on the beat, right or wrong chord). */
+  readonly coveredCount?: number;
+  /** Coverage rate in [0, 100]: (total - miss) / total * 100. */
+  readonly coverageRate?: number;
+  /** Number of passing events (non-miss and non-wrong). */
+  readonly passCount?: number;
+  /** Pass rate in [0, 100]: (total - miss - wrong) / total * 100. */
+  readonly passRate?: number;
+  readonly wrongCount?: number;
+  readonly missCount?: number;
 }
 
 export interface ChordTransitionBottleneck {
@@ -94,6 +113,12 @@ export interface WeakSpotReport {
   readonly sectionScores: readonly SectionScore[];
   readonly weakSpots: readonly WeakSpotItem[];
   readonly bottlenecks: readonly ChordTransitionBottleneck[];
+  /** Pass rate in [0, 100]: (total - miss - wrong) / total * 100. */
+  readonly passRate?: number;
+  /** Coverage rate in [0, 100]: (total - miss) / total * 100. */
+  readonly coverageRate?: number;
+  /** Breakdown of judgements across the 6 grade buckets. */
+  readonly gradeCounts?: GradeCounts;
 }
 
 export interface PracticeSessionRecord {

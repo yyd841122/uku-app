@@ -600,14 +600,22 @@ describe('V2.0 Track B — MultiStemAudioPlayer, AudioUploadPanel, SongsPage & 5
       fireEvent.click(screen.getByRole('button', { name: 'Trigger Play' }));
       expect(playSpy).not.toHaveBeenCalled();
 
-      // Now IndexedDB hydration resolves -> player.play() must fire immediately!
+      // Now IndexedDB hydration resolves during the 4-beat count-in:
+      // stems load immediately, must NOT jump the gun during count-in, and start once count-in finishes.
       const blob = new Blob(['stem'], { type: 'audio/wav' });
       resolveStems({ vocals: blob, accompaniment: blob });
 
       await waitFor(() => {
         expect(loadSpy).toHaveBeenCalledTimes(1);
-        expect(playSpy).toHaveBeenCalledTimes(1);
       });
+      expect(playSpy).not.toHaveBeenCalled();
+
+      await waitFor(
+        () => {
+          expect(playSpy).toHaveBeenCalledTimes(1);
+        },
+        { timeout: 3500 }
+      );
     } finally {
       (window as unknown as { AudioContext?: unknown }).AudioContext = origAudioCtx;
     }

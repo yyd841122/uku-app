@@ -5,6 +5,8 @@
  * (e.g. C vs Am, F vs Dm, G vs Em, G vs G7).
  */
 
+import type { TuningMode } from '../../contracts';
+import { getChordVoicing, voicingToMidiNotes } from '../../data/chords-db';
 import { computeChroma } from './chroma-dsp';
 
 export interface ChordTemplate {
@@ -62,6 +64,33 @@ function buildTemplateVector(pitchClasses: readonly number[]): Float32Array {
     const pc = ((pitchClasses[i] % 12) + 12) % 12;
     // Give root slightly higher weight (1.15) while keeping chord tones balanced
     vec[pc] = i === 0 ? 1.15 : 1.0;
+  }
+  let normSq = 0;
+  for (let i = 0; i < 12; i++) normSq += vec[i] * vec[i];
+  const norm = Math.sqrt(normSq) || 1;
+  for (let i = 0; i < 12; i++) vec[i] /= norm;
+  return vec;
+}
+
+/**
+ * Build a 12-bin L2-normalized template weighted by the actual 4-string ukulele
+ * voicing multiplicity (e.g. C [0,0,0,3] -> C:2, E:1, G:1).
+ * Returns null if the chord symbol is not found in the ukulele voicing table.
+ */
+export function buildVoicingWeightedVector(
+  symbol: string,
+  tuning: TuningMode = 'high-g'
+): Float32Array | null {
+  const normSym = normalizeChordSymbol(symbol);
+  const voicing = getChordVoicing(normSym);
+  if (!voicing) return null;
+  const midiNotes = voicingToMidiNotes(voicing, tuning);
+  if (midiNotes.length === 0) return null;
+
+  const vec = new Float32Array(12);
+  for (const midi of midiNotes) {
+    const pc = ((midi % 12) + 12) % 12;
+    vec[pc] += 1;
   }
   let normSq = 0;
   for (let i = 0; i < 12; i++) normSq += vec[i] * vec[i];
@@ -137,10 +166,11 @@ const CONFUSION_RIVALS: Readonly<Record<string, readonly string[]>> = {
 
 export const CHORD_TEMPLATES: readonly ChordTemplate[] = CORE_CHORD_SYMBOLS.map((symbol) => {
   const pcs = parseChordSymbolToPitchClasses(symbol) ?? [0, 4, 7];
+  const voicingVec = buildVoicingWeightedVector(symbol, 'high-g');
   return {
     symbol,
     pitchClasses: pcs,
-    vector: buildTemplateVector(pcs),
+    vector: voicingVec ?? buildTemplateVector(pcs),
   };
 });
 
@@ -154,10 +184,11 @@ export function getOrCreateChordTemplate(symbol: string): ChordTemplate | null {
   if (existing) return existing;
   const pcs = parseChordSymbolToPitchClasses(norm);
   if (!pcs) return null;
+  const voicingVec = buildVoicingWeightedVector(norm, 'high-g');
   const created: ChordTemplate = {
     symbol: norm,
     pitchClasses: pcs,
-    vector: buildTemplateVector(pcs),
+    vector: voicingVec ?? buildTemplateVector(pcs),
   };
   TEMPLATE_MAP.set(norm, created);
   return created;
@@ -219,15 +250,23 @@ export interface ChordMatchResult {
   readonly topCandidates: readonly { symbol: string; score: number }[];
 }
 
+export interface MatchChordOptions {
+  /** Closed-set chord symbols for the active song. When non-empty, narrows both candidates and rivals. */
+  readonly allowedSymbols?: readonly string[] | null;
+}
+
 /**
  * Match a 12-bin chromagram against ukulele chord templates.
  * When `expectedSymbol` is provided, runs Guided Verification to accurately
  * distinguish closely related confusion pairs (e.g. C vs Am, F vs Dm, G vs G7).
+ * When `options.allowedSymbols` is non-empty, strictly restricts matching and
+ * rival checks to the song's closed chord vocabulary (plus `expectedSymbol`).
  */
 export function matchChord(
   chroma: readonly number[] | Float32Array,
   expectedSymbol: string | null = null,
-  minConfidence = 0.55
+  minConfidence = 0.55,
+  options?: MatchChordOptions
 ): ChordMatchResult {
   // Check if chromagram has meaningful energy
   let energy = 0;
@@ -243,10 +282,34 @@ export function matchChord(
   }
 
   const normalizedExpected = expectedSymbol ? normalizeChordSymbol(expectedSymbol) : null;
-  const candidates: ChordTemplate[] = [...CHORD_TEMPLATES];
-  if (normalizedExpected && !TEMPLATE_MAP.has(normalizedExpected)) {
-    const custom = getOrCreateChordTemplate(normalizedExpected);
-    if (custom) candidates.push(custom);
+
+  // Build closed-set candidate list when allowedSymbols is provided and non-empty
+  let allowedSet: Set<string> | null = null;
+  let candidates: ChordTemplate[];
+  if (options?.allowedSymbols && options.allowedSymbols.length > 0) {
+    allowedSet = new Set<string>();
+    for (const rawSym of options.allowedSymbols) {
+      const norm = normalizeChordSymbol(rawSym);
+      if (norm) allowedSet.add(norm);
+    }
+    if (normalizedExpected) {
+      allowedSet.add(normalizedExpected);
+    }
+    candidates = [];
+    for (const sym of allowedSet) {
+      const tpl = getOrCreateChordTemplate(sym);
+      if (tpl) candidates.push(tpl);
+    }
+    if (candidates.length === 0) {
+      candidates = [...CHORD_TEMPLATES];
+      allowedSet = null;
+    }
+  } else {
+    candidates = [...CHORD_TEMPLATES];
+    if (normalizedExpected && !TEMPLATE_MAP.has(normalizedExpected)) {
+      const custom = getOrCreateChordTemplate(normalizedExpected);
+      if (custom) candidates.push(custom);
+    }
   }
 
   const scored = candidates
@@ -261,7 +324,7 @@ export function matchChord(
     score: Math.round(item.score * 1000) / 1000,
   }));
 
-  let best = scored[0];
+  const best = scored[0];
 
   // Guided Verification when expected chord is known
   if (normalizedExpected) {
@@ -271,11 +334,16 @@ export function matchChord(
       const expectedScore = expectedEntry ? expectedEntry.score : scoreTemplate(chroma, expectedTpl);
 
       // Check distinguishing pitch classes against top candidate and known confusion rivals
-      const rivalsToCheck = new Set<string>([
+      const rawRivals = new Set<string>([
         best.template.symbol,
         ...(CONFUSION_RIVALS[normalizedExpected] ?? []),
       ]);
-      rivalsToCheck.delete(normalizedExpected);
+      rawRivals.delete(normalizedExpected);
+
+      // In closed-set mode, never let an out-of-song rival (e.g. Cmaj7/Am7) defeat expected
+      const rivalsToCheck = allowedSet
+        ? new Set<string>(Array.from(rawRivals).filter((sym) => allowedSet!.has(sym)))
+        : rawRivals;
 
       let defeatedByRival: { symbol: string; score: number } | null = null;
       const expectedPcSet = new Set(expectedTpl.pitchClasses);
@@ -304,6 +372,17 @@ export function matchChord(
           rivalDiffEnergy > Math.max(0.18, expectedDiffEnergy * 1.45);
         const expectedMissingDiff =
           expectedOnly.length > 0 && expectedDiffEnergy < 0.08 && rivalScore >= expectedScore - 0.04;
+
+        // Close-neighbor margin protection (e.g. G vs G7 sharing 3 tones):
+        // when expected already meets minConfidence and rival is within +0.03 without
+        // overwhelming distinguishing-tone dominance, protect expected chord.
+        const withinCloseMargin =
+          expectedScore >= minConfidence &&
+          rivalScore - expectedScore <= 0.03 &&
+          !rivalDominatesDiff;
+        if (withinCloseMargin) {
+          continue;
+        }
 
         if (
           (rivalDominatesDiff && rivalScore >= expectedScore - 0.05) ||
@@ -365,10 +444,11 @@ export function analyzePcmForChord(
   pcm: Float32Array,
   sampleRate: number,
   expectedSymbol: string | null = null,
-  minConfidence = 0.55
+  minConfidence = 0.55,
+  options?: MatchChordOptions
 ): ChordMatchResult & { readonly chroma: readonly number[] } {
   const chromaVec = computeChroma(pcm, sampleRate);
-  const result = matchChord(chromaVec, expectedSymbol, minConfidence);
+  const result = matchChord(chromaVec, expectedSymbol, minConfidence, options);
   return {
     ...result,
     chroma: Array.from(chromaVec),

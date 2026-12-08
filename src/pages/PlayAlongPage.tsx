@@ -5,8 +5,10 @@ import {
   Gauge,
   LayoutGrid,
   ListMusic,
+  Maximize2,
   Mic,
   MicOff,
+  Minimize2,
   Music2,
   Pause,
   Play,
@@ -31,7 +33,9 @@ import type {
   UkuSong,
   WeakSpotReport,
 } from '../contracts';
+import { getChordVoicing, getChordVoicingById } from '../data/chords-db';
 import { getSongLyrics, getSongTabEvents } from '../data/tab-utils';
+import { getNextChordHint } from '../engine/audio/count-in';
 import { useAudioEngine } from '../engine/audio/useAudioEngine';
 import { PlayAlongCanvas } from '../engine/renderer/PlayAlongCanvas';
 import { TAB_ZOOM_LEVELS, type TabZoomLevel } from '../engine/renderer/tab-engraving';
@@ -44,13 +48,17 @@ import {
   getSavedDisplayStyle,
   getSavedMicConfig,
   getSavedTabPrefs,
+  getSongTranspose,
   saveCalibrationResult,
   saveDisplayStyle,
   saveMicConfig,
   savePracticeSession,
+  saveSongTranspose,
   saveTabPrefs,
   type TabViewPrefs,
 } from '../storage/practice-db';
+import { createWakeLockManager, type WakeLockManager } from '../utils/wake-lock';
+import { ChordDiagramSvg } from '../components/ChordDiagramSvg';
 import { FingeringHintStrip } from '../components/FingeringHintStrip';
 import { LatencyCalibrationModal } from '../components/LatencyCalibrationModal';
 import { PracticeReportModal } from '../components/PracticeReportModal';
@@ -130,6 +138,12 @@ export function PlayAlongPage({
   const [latestReport, setLatestReport] = useState<WeakSpotReport | null>(null);
   const [activeReinforce, setActiveReinforce] = useState<ReinforceConfig | null>(null);
   const [showMicSettings, setShowMicSettings] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const wakeLockRef = useRef<WakeLockManager | null>(null);
+  if (!wakeLockRef.current) {
+    wakeLockRef.current = createWakeLockManager();
+  }
 
   const isFingerstyle = song?.meta.playStyle === 'fingerstyle';
   const savedDisplayStyleRef = useRef<DisplayStyle>('chord-cards');
@@ -233,9 +247,122 @@ export function PlayAlongPage({
     void saveTabPrefs(next);
   }, []);
 
-  // Keep live playback status in a ref so mic listeners never read a stale closure
+  // H1: Sync closed-set song chords to mic matcher whenever song changes; clear on unmount
+  useEffect(() => {
+    if (!song) {
+      mic.setSongChords(null);
+      return;
+    }
+    const uniqueSymbols = Array.from(
+      new Set(song.chords.map((c) => c.symbol).filter((s) => s.trim().length > 0))
+    );
+    mic.setSongChords(uniqueSymbols.length > 0 ? uniqueSymbols : null);
+    return () => {
+      mic.setSongChords(null);
+    };
+  }, [song, mic]);
+
+  // H3: Load persisted per-song virtual capo transpose semitones with race guard
+  useEffect(() => {
+    if (!song) {
+      audio.setTransposeSemitones(0);
+      return;
+    }
+    let cancelled = false;
+    void getSongTranspose(song.id).then((savedSemitones) => {
+      if (!cancelled) {
+        audio.setTransposeSemitones(savedSemitones);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [song?.id]);
+
+  // H6: Screen WakeLock during playback or count-in; release on pause/stop/unmount
+  const isPlayingOrCountingIn =
+    audio.state.status === 'playing' || Boolean(audio.state.countIn?.active);
+
+  useEffect(() => {
+    const manager = wakeLockRef.current;
+    if (!manager) return;
+    if (isPlayingOrCountingIn) {
+      void manager.acquire();
+    } else {
+      void manager.release();
+    }
+  }, [isPlayingOrCountingIn]);
+
+  useEffect(() => {
+    return () => {
+      wakeLockRef.current?.dispose();
+    };
+  }, []);
+
+  // H6: Fullscreen focus mode (Esc key + browser fullscreenchange sync)
+  const handleToggleFullscreen = useCallback(() => {
+    setIsFullscreen((prev) => {
+      const next = !prev;
+      if (next) {
+        const el = containerRef.current;
+        if (el && typeof el.requestFullscreen === 'function') {
+          void el.requestFullscreen().catch(() => {});
+        }
+      } else if (
+        typeof document !== 'undefined' &&
+        document.fullscreenElement &&
+        typeof document.exitFullscreen === 'function'
+      ) {
+        void document.exitFullscreen().catch(() => {});
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsFullscreen(false);
+        if (
+          typeof document !== 'undefined' &&
+          document.fullscreenElement &&
+          typeof document.exitFullscreen === 'function'
+        ) {
+          void document.exitFullscreen().catch(() => {});
+        }
+      }
+    };
+    const handleFsChange = () => {
+      if (typeof document !== 'undefined' && !document.fullscreenElement) {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('fullscreenchange', handleFsChange);
+    };
+  }, [isFullscreen]);
+
+  const handleChangeTranspose = useCallback(
+    (nextSemitones: number) => {
+      const clamped = Math.max(-6, Math.min(6, Math.round(nextSemitones)));
+      audio.setTransposeSemitones(clamped);
+      if (song) {
+        void saveSongTranspose(song.id, clamped);
+      }
+    },
+    [audio, song]
+  );
+
+  // Keep live playback status & count-in flag in refs so mic listeners never read stale closures
   const playbackStatusRef = useRef(audio.state.status);
   playbackStatusRef.current = audio.state.status;
+  const countInActiveRef = useRef(Boolean(audio.state.countIn?.active));
+  countInActiveRef.current = Boolean(audio.state.countIn?.active);
 
   // Reset ended-run guard whenever playback restarts
   useEffect(() => {
@@ -274,7 +401,7 @@ export function PlayAlongPage({
 
   // Keep mic expected chord / tab event synced during playback or Wait-for-Note
   useEffect(() => {
-    if (!song) {
+    if (!song || audio.state.countIn?.active) {
       mic.setExpectedChord(null);
       mic.setExpectedTabEvent(null);
       return;
@@ -316,6 +443,7 @@ export function PlayAlongPage({
     waitingTabEvent,
     playAlongTargetTabEvent,
     audio.state.status,
+    audio.state.countIn?.active,
     audio.state.activeChordEventId,
     audio.state.currentTimeSec,
     mic,
@@ -325,6 +453,8 @@ export function PlayAlongPage({
   useEffect(() => {
     if (!song || isFingerstyle || noMicPracticeMode || mic.status !== 'active') return;
     const unsub = mic.onChordDetected((event) => {
+      // H2 invariant: strictly skip mic scoring during count-in / loop transition countdown
+      if (countInActiveRef.current) return;
       // Find nearest chord event around detected songTimeSec
       let closest = song.chords[0];
       let minDist = Infinity;
@@ -347,6 +477,8 @@ export function PlayAlongPage({
   useEffect(() => {
     if (!song || !isFingerstyle || noMicPracticeMode || mic.status !== 'active') return;
     const unsub = mic.onNoteDetected((event) => {
+      // H2 invariant: strictly skip mic scoring during count-in / loop transition countdown
+      if (countInActiveRef.current) return;
       if (fingerstyleMode === 'wait-for-note') {
         if (!waitingTabEvent || event.expectedMidis.length === 0) return;
         scoringRef.current.recordNoteDetection(event, waitingTabEvent);
@@ -694,6 +826,8 @@ export function PlayAlongPage({
   }
 
   const isPlaying = audio.state.status === 'playing';
+  const countIn = audio.state.countIn;
+  const transposeSemitones = audio.state.transposeSemitones;
   const { mixer } = audio.state;
   const hasAudioStems = Boolean(
     song.tracks.audioStems &&
@@ -703,6 +837,18 @@ export function PlayAlongPage({
         song.tracks.audioStems.drumsKey ||
         song.tracks.audioStems.bassKey)
   );
+
+  const countInPreviewVoicing =
+    countIn?.active && (countIn.previewVoicingId || countIn.previewChordSymbol)
+      ? (countIn.previewVoicingId
+          ? getChordVoicingById(countIn.previewVoicingId)
+          : undefined) ??
+        (countIn.previewChordSymbol
+          ? getChordVoicing(countIn.previewChordSymbol)
+          : undefined)
+      : undefined;
+
+  const nextChordHint = getNextChordHint(song, audio.state.activeChordEventId);
 
   // Active-beat karaoke indicator data
   const nowSec = audio.state.currentTimeSec;
@@ -725,7 +871,16 @@ export function PlayAlongPage({
     null;
 
   return (
-    <div className="space-y-4">
+    <div
+      ref={containerRef}
+      data-testid="play-along-root"
+      data-fullscreen={isFullscreen ? 'true' : 'false'}
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-40 space-y-4 overflow-y-auto bg-slate-950 p-4 sm:p-6'
+          : 'space-y-4'
+      }
+    >
       {/* Top Song Header, View Switcher & Transport */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
         <div className="min-w-0">
@@ -783,10 +938,10 @@ export function PlayAlongPage({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => (isPlaying ? audio.pause() : void audio.play())}
+            onClick={() => (isPlayingOrCountingIn ? audio.pause() : void audio.play())}
             className="inline-flex items-center gap-2 rounded-xl bg-amber-500 px-5 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-amber-500/20 hover:bg-amber-400"
           >
-            {isPlaying ? (
+            {isPlayingOrCountingIn ? (
               <>
                 <Pause className="h-4 w-4" />
                 暂停
@@ -832,6 +987,29 @@ export function PlayAlongPage({
               查看报告 ({latestReport.overallScore}分)
             </button>
           )}
+
+          <button
+            type="button"
+            aria-pressed={isFullscreen}
+            onClick={handleToggleFullscreen}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition ${
+              isFullscreen
+                ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+            }`}
+          >
+            {isFullscreen ? (
+              <>
+                <Minimize2 className="h-4 w-4" />
+                退出全屏
+              </>
+            ) : (
+              <>
+                <Maximize2 className="h-4 w-4" />
+                全屏专注
+              </>
+            )}
+          </button>
         </div>
       </div>
 
@@ -1062,30 +1240,94 @@ export function PlayAlongPage({
         </div>
       )}
 
-      {/* 60fps Play-Along Canvas (Chord Card Flow or Sheet-Music 4-String Tab) */}
-      <PlayAlongCanvas
-        song={song}
-        getCurrentTimeSec={audio.getCurrentTimeSec}
-        isPlaying={isPlaying}
-        loopRange={audio.state.loopRange}
-        judgements={judgements}
-        displayStyle={displayStyle}
-        waitingTabEventId={waitingTabEvent?.id ?? null}
-        tabZoom={tabPrefs.zoom}
-        tabTheme={tabPrefs.theme}
-        showTabChords={tabPrefs.showChordDiagrams}
-        showNumberedNotation={tabPrefs.showNumberedNotation}
-        onSeek={audio.seek}
-        className={
-          displayStyle === 'tab'
-            ? `h-72 w-full rounded-2xl border sm:h-80 md:h-[360px] ${
-                tabPrefs.theme === 'paper'
-                  ? 'border-amber-200/80 bg-[#fffaf1]'
-                  : 'border-slate-800 bg-slate-950'
-              }`
-            : 'h-64 w-full rounded-2xl border border-slate-800 bg-slate-900 sm:h-72'
-        }
-      />
+      {/* 60fps Play-Along Canvas + H2 Count-In Overlay */}
+      <div className="relative">
+        <PlayAlongCanvas
+          song={song}
+          getCurrentTimeSec={audio.getCurrentTimeSec}
+          isPlaying={isPlaying}
+          loopRange={audio.state.loopRange}
+          judgements={judgements}
+          displayStyle={displayStyle}
+          waitingTabEventId={waitingTabEvent?.id ?? null}
+          tabZoom={tabPrefs.zoom}
+          tabTheme={tabPrefs.theme}
+          showTabChords={tabPrefs.showChordDiagrams}
+          showNumberedNotation={tabPrefs.showNumberedNotation}
+          onSeek={audio.seek}
+          className={
+            displayStyle === 'tab'
+              ? `h-72 w-full rounded-2xl border sm:h-80 md:h-[360px] ${
+                  tabPrefs.theme === 'paper'
+                    ? 'border-amber-200/80 bg-[#fffaf1]'
+                    : 'border-slate-800 bg-slate-950'
+                }`
+              : 'h-64 w-full rounded-2xl border border-slate-800 bg-slate-900 sm:h-72'
+          }
+        />
+
+        {countIn?.active && (
+          <div
+            data-testid="count-in-overlay"
+            role="status"
+            aria-live="polite"
+            className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-2xl bg-slate-950/70 p-4 backdrop-blur-[2px]"
+          >
+            <div className="flex flex-wrap items-center justify-center gap-5 rounded-2xl border border-amber-400/50 bg-slate-900/95 px-6 py-4 shadow-2xl">
+              <div className="flex flex-col items-center">
+                <span className="rounded-full bg-amber-500/20 px-3 py-0.5 text-xs font-bold text-amber-300">
+                  {countIn.reason === 'loop' ? '循环过渡拍' : '预备拍'}
+                </span>
+                <div
+                  data-testid="count-in-beat-number"
+                  className="mt-1 font-mono text-5xl font-black leading-none text-amber-400"
+                >
+                  {countIn.currentBeat}
+                </div>
+                <div className="mt-1 text-xs font-semibold text-slate-300">
+                  第 {countIn.currentBeat} / {countIn.totalBeats} 拍
+                </div>
+                <div className="mt-2 flex items-center gap-1.5" aria-hidden="true">
+                  {Array.from({ length: countIn.totalBeats }).map((_, idx) => {
+                    const beatNum = idx + 1;
+                    const active = beatNum === countIn.currentBeat;
+                    const passed = beatNum < countIn.currentBeat;
+                    return (
+                      <span
+                        key={beatNum}
+                        className={`h-2.5 w-2.5 rounded-full transition ${
+                          active
+                            ? 'scale-125 bg-amber-400 shadow-sm shadow-amber-400/70'
+                            : passed
+                              ? 'bg-emerald-400/70'
+                              : 'bg-slate-700'
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+
+              {countIn.previewChordSymbol && (
+                <div
+                  data-testid="count-in-preview-chord"
+                  className="flex flex-col items-center border-l border-slate-700/80 pl-5"
+                >
+                  <span className="text-[11px] font-semibold text-slate-400">
+                    {countIn.reason === 'loop' ? '回跳起点和弦' : '首小节和弦'}
+                  </span>
+                  <span className="mt-0.5 text-lg font-extrabold text-amber-200">
+                    {countIn.previewChordSymbol}
+                  </span>
+                  {countInPreviewVoicing && (
+                    <ChordDiagramSvg voicing={countInPreviewVoicing} size="sm" className="mt-1" />
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Collapsible Fingering Hint Strip (Current + Next Action) */}
       {displayStyle === 'tab' && tabPrefs.showFingeringHints && (
@@ -1121,48 +1363,152 @@ export function PlayAlongPage({
             </span>
           )}
         </div>
+        {song.chords.length > 0 && (
+          <span
+            data-testid="next-chord-hint"
+            data-hint-kind={nextChordHint.kind}
+            className={`shrink-0 rounded-md px-2.5 py-0.5 text-[11px] font-bold ${
+              nextChordHint.kind === 'hold'
+                ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                : nextChordHint.kind === 'change'
+                  ? 'border border-amber-500/40 bg-amber-500/15 text-amber-200'
+                  : 'bg-slate-800 text-slate-400'
+            }`}
+          >
+            {nextChordHint.label}
+          </span>
+        )}
       </div>
 
-      {/* Section Quick Selector & A-B Loop Pills */}
-      {song.sections.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-800 bg-slate-900/80 px-4 py-3">
-          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-400">
-            <Repeat className="h-3.5 w-3.5 text-amber-400" />
-            段落 A-B 循环：
-          </span>
-          {song.sections.map((sec) => {
-            const isLooped =
-              audio.state.loopRange?.enabled &&
-              audio.state.loopRange.sectionId === sec.id;
-            return (
-              <button
-                key={sec.id}
-                type="button"
-                onClick={() => handleSelectSectionLoop(sec.id)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  isLooped
-                    ? 'bg-amber-500 text-slate-950'
-                    : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                }`}
-              >
-                {sec.name} ({sec.startBar}–{sec.endBar})
-              </button>
-            );
-          })}
-          {audio.state.loopRange?.enabled && (
+      {/* Section Quick Selector, Loop Options & H3 Virtual Capo */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-slate-800 bg-slate-900/80 px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {song.sections.length > 0 && (
+            <>
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-400">
+                <Repeat className="h-3.5 w-3.5 text-amber-400" />
+                段落 A-B 循环：
+              </span>
+              {song.sections.map((sec) => {
+                const isLooped =
+                  audio.state.loopRange?.enabled &&
+                  audio.state.loopRange.sectionId === sec.id;
+                return (
+                  <button
+                    key={sec.id}
+                    type="button"
+                    onClick={() => handleSelectSectionLoop(sec.id)}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                      isLooped
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {sec.name} ({sec.startBar}–{sec.endBar})
+                  </button>
+                );
+              })}
+              {audio.state.loopRange?.enabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    audio.setLoopRange(null);
+                    setActiveReinforce(null);
+                  }}
+                  className="text-xs text-rose-300 hover:underline"
+                >
+                  取消循环
+                </button>
+              )}
+            </>
+          )}
+
+          {/* H2 Loop Count-In & Full-Song Loop Toggles */}
+          <button
+            type="button"
+            aria-pressed={audio.state.loopCountInEnabled}
+            onClick={() =>
+              audio.setLoopCountInEnabled(!audio.state.loopCountInEnabled)
+            }
+            className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+              audio.state.loopCountInEnabled
+                ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            循环过渡拍 {audio.state.loopCountInEnabled ? '开' : '关'}
+          </button>
+          <button
+            type="button"
+            aria-pressed={audio.state.fullSongLoopEnabled}
+            onClick={() =>
+              audio.setFullSongLoopEnabled(!audio.state.fullSongLoopEnabled)
+            }
+            className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+              audio.state.fullSongLoopEnabled
+                ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            整曲循环 {audio.state.fullSongLoopEnabled ? '开' : '关'}
+          </button>
+        </div>
+
+        {/* H3 Virtual Capo (±6 semitones) */}
+        <div
+          data-testid="virtual-capo-control"
+          className="flex flex-wrap items-center gap-1.5 text-xs"
+        >
+          <span className="font-semibold text-slate-400">变调夹：</span>
+          <div className="inline-flex items-center rounded-lg border border-slate-700 bg-slate-950 p-0.5">
             <button
               type="button"
-              onClick={() => {
-                audio.setLoopRange(null);
-                setActiveReinforce(null);
-              }}
-              className="ml-auto text-xs text-rose-300 hover:underline"
+              aria-label="降低半音"
+              disabled={transposeSemitones <= -6}
+              onClick={() => handleChangeTranspose(transposeSemitones - 1)}
+              className="rounded-md px-2 py-0.5 font-mono text-xs font-bold text-slate-200 hover:bg-slate-800 disabled:opacity-35"
             >
-              取消循环
+              -
+            </button>
+            <span
+              data-testid="transpose-value"
+              className={`min-w-[4.5rem] px-2 text-center font-mono text-[11px] font-bold ${
+                transposeSemitones === 0 ? 'text-slate-300' : 'text-amber-300'
+              }`}
+            >
+              {transposeSemitones === 0
+                ? '原调'
+                : `${transposeSemitones > 0 ? '+' : ''}${transposeSemitones} 半音`}
+            </span>
+            <button
+              type="button"
+              aria-label="升高半音"
+              disabled={transposeSemitones >= 6}
+              onClick={() => handleChangeTranspose(transposeSemitones + 1)}
+              className="rounded-md px-2 py-0.5 font-mono text-xs font-bold text-slate-200 hover:bg-slate-800 disabled:opacity-35"
+            >
+              +
+            </button>
+          </div>
+          {transposeSemitones !== 0 && (
+            <button
+              type="button"
+              onClick={() => handleChangeTranspose(0)}
+              className="rounded-md border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-semibold text-slate-300 hover:bg-slate-700"
+            >
+              归零
             </button>
           )}
+          {hasAudioStems && transposeSemitones !== 0 && (
+            <span
+              data-testid="stem-transpose-hint"
+              className="text-[11px] text-sky-300"
+            >
+              原曲分轨保持原调，移调仅作用于示范琴声
+            </span>
+          )}
         </div>
-      )}
+      </div>
 
       {/* Real-time Mic Scoring Control Bar (Speaker-first, NO forced headphone prompt) */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">

@@ -64,6 +64,15 @@ export type PlaybackStatus =
   | 'paused'
   | 'ended';
 
+export interface CountInState {
+  readonly active: boolean;
+  readonly reason: 'start' | 'loop';
+  readonly currentBeat: number;
+  readonly totalBeats: number;
+  readonly previewChordSymbol: string | null;
+  readonly previewVoicingId: string | null;
+}
+
 export interface PlaybackState {
   readonly status: PlaybackStatus;
   readonly currentTimeSec: number;
@@ -75,6 +84,14 @@ export interface PlaybackState {
   readonly activeSectionId: string | null;
   readonly activeChordEventId: string | null;
   readonly usingFallbackSynth: boolean;
+  /** Virtual capo semitone offset in [-6, +6] applied to synth tracks. */
+  readonly transposeSemitones: number;
+  /** Active count-in / loop transition countdown state, or null when inactive. */
+  readonly countIn: CountInState | null;
+  /** Whether to insert a 1-bar transition count-in before looping back. */
+  readonly loopCountInEnabled: boolean;
+  /** Whether to loop the entire song upon reaching the end. */
+  readonly fullSongLoopEnabled: boolean;
 }
 
 export interface IAudioEngine {
@@ -85,6 +102,9 @@ export interface IAudioEngine {
   seek(timeSec: number): void;
   setPlaybackRate(rate: number): void;
   setLoopRange(range: LoopRange | null): void;
+  setTransposeSemitones(semitones: number): void;
+  setLoopCountInEnabled(enabled: boolean): void;
+  setFullSongLoopEnabled(enabled: boolean): void;
   updateMixer(patch: Partial<MixerState>): void;
   /** High-precision master clock read for 60fps Canvas & mic scoring. */
   getCurrentTimeSec(): number;

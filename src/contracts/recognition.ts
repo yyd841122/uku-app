@@ -104,6 +104,7 @@ export interface IMicEngine {
   stop(): void;
   updateConfig(patch: Partial<MicConfig>): Promise<void>;
   setExpectedChord(symbol: string | null, expectedTimeSec?: number): void;
+  setSongChords(symbols: readonly string[] | null): void;
   setExpectedTabEvent(event: TabEvent | null): void;
   onTunerReading(listener: (reading: TunerReading) => void): () => void;
   onStrumOnset(listener: (event: StrumOnsetEvent) => void): () => void;

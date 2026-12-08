@@ -154,7 +154,11 @@ export default function App() {
         )}
 
         {activeTab === 'stats' && (
-          <StatsPage sessions={sessions} masteryMap={masteryMap} />
+          <StatsPage
+            sessions={sessions}
+            masteryMap={masteryMap}
+            onDataRestored={refreshPersistence}
+          />
         )}
 
         {activeTab === 'tuner' && <TunerPage />}

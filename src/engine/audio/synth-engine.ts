@@ -7,6 +7,7 @@ import {
   type UkuleleVoicing,
 } from '../../contracts';
 import { voicingToMidiNotes } from '../../data/chords-db';
+import { pluckStringPcm } from './karplus-strong';
 
 const SMPLR_INSTRUMENT_MAP: Record<InstrumentId, string> = {
   acoustic_guitar: 'acoustic_guitar_nylon',
@@ -54,6 +55,8 @@ export class MultiBusSynthEngine {
   private loadedInstruments = new Map<InstrumentId, Soundfont>();
   private loadingInstruments = new Set<InstrumentId>();
   private usingFallback = true;
+  private readonly ksBufferCache = new Map<string, AudioBuffer>();
+  private static readonly MAX_KS_CACHE_ENTRIES = 96;
 
   constructor(ctx: AudioContext, options?: SynthEngineOptions) {
     this.ctx = ctx;
@@ -265,21 +268,32 @@ export class MultiBusSynthEngine {
   /**
    * Direct ukulele chord strum preview (for chord library & switch practice).
    */
-  playChordPreview(voicing: UkuleleVoicing): void {
+  playChordPreview(voicing: UkuleleVoicing, transposeSemitones = 0): void {
     const midiNotes = voicingToMidiNotes(voicing, voicing.tuning ?? 'high-g');
     const now = this.ctx.currentTime;
     midiNotes.forEach((midi, idx) => {
-      this.playFallbackPluck(midi, now + idx * 0.028, 0.75, 0.36, this.masterGain);
+      this.playFallbackPluck(
+        midi + transposeSemitones,
+        now + idx * 0.028,
+        0.75,
+        0.36,
+        this.masterGain,
+        idx as 0 | 1 | 2 | 3
+      );
     });
   }
 
   /**
    * Direct single-note plucked ukulele preview (for fingerstyle practice).
    */
-  playNotePreview(midi: number, stringIndex?: 0 | 1 | 2 | 3): void {
+  playNotePreview(
+    midi: number,
+    stringIndex?: 0 | 1 | 2 | 3,
+    transposeSemitones = 0
+  ): void {
     if (midi <= 0) return;
     this.playFallbackPluck(
-      midi,
+      midi + transposeSemitones,
       this.ctx.currentTime,
       0.72,
       0.42,
@@ -291,7 +305,7 @@ export class MultiBusSynthEngine {
   /**
    * Direct tab event preview (single pluck, dyad, or strum).
    */
-  playTabEventPreview(event: TabEvent): void {
+  playTabEventPreview(event: TabEvent, transposeSemitones = 0): void {
     const now = this.ctx.currentTime;
     const playable = event.notes.filter((n) => n.fret >= 0 && n.midi > 0);
     const ordered =
@@ -302,7 +316,7 @@ export class MultiBusSynthEngine {
           ? idx * 0.024
           : 0;
       this.playFallbackPluck(
-        note.midi,
+        note.midi + transposeSemitones,
         now + offset,
         0.72,
         0.38,
@@ -321,18 +335,66 @@ export class MultiBusSynthEngine {
     const osc = this.ctx.createOscillator();
     const env = this.ctx.createGain();
 
+    // Fixed pure sine frequency (880Hz normal / 1320Hz accent) with soft 4ms attack
+    // and 35ms decay so speaker-mode dual notch filters (880/1320Hz, Q=7) reject bleed >= 40 dB.
     osc.type = 'sine';
     osc.frequency.setValueAtTime(accent ? 1320 : 880, start);
-    osc.frequency.exponentialRampToValueAtTime(accent ? 660 : 440, start + 0.03);
 
     env.gain.setValueAtTime(0.0001, start);
-    env.gain.linearRampToValueAtTime(accent ? 0.5 : 0.32, start + 0.002);
-    env.gain.exponentialRampToValueAtTime(0.0001, start + 0.04);
+    env.gain.linearRampToValueAtTime(accent ? 0.5 : 0.32, start + 0.004);
+    env.gain.exponentialRampToValueAtTime(0.0001, start + 0.035);
 
     osc.connect(env);
     env.connect(destination);
     osc.start(start);
-    osc.stop(start + 0.045);
+    osc.stop(start + 0.04);
+  }
+
+  private supportsKarplusStrongBuffers(): boolean {
+    return (
+      typeof this.ctx.createBuffer === 'function' &&
+      typeof this.ctx.createBufferSource === 'function'
+    );
+  }
+
+  private getOrCreateKarplusBuffer(
+    midi: number,
+    durationSec: number,
+    stringIndex?: 0 | 1 | 2 | 3
+  ): AudioBuffer {
+    const roundedDur = Math.max(0.2, Math.round(durationSec * 10) / 10);
+    const key = `${Math.round(midi * 10)}:${stringIndex ?? 'x'}:${roundedDur}`;
+    const existing = this.ksBufferCache.get(key);
+    if (existing) {
+      return existing;
+    }
+
+    const sr =
+      typeof this.ctx.sampleRate === 'number' && this.ctx.sampleRate > 0
+        ? this.ctx.sampleRate
+        : 44100;
+    const freq = midiToHz(midi);
+    const pcm = pluckStringPcm(freq, sr, {
+      durationSec: roundedDur,
+      decay: 0.996,
+      seed: Math.round(midi * 131 + (stringIndex ?? 0) * 17),
+    });
+
+    const audioBuf = this.ctx.createBuffer(1, pcm.length, sr);
+    if (typeof audioBuf.copyToChannel === 'function') {
+      audioBuf.copyToChannel(new Float32Array(pcm), 0);
+    } else if (typeof audioBuf.getChannelData === 'function') {
+      audioBuf.getChannelData(0).set(pcm);
+    }
+
+    if (this.ksBufferCache.size >= MultiBusSynthEngine.MAX_KS_CACHE_ENTRIES) {
+      const oldestKey = this.ksBufferCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.ksBufferCache.delete(oldestKey);
+      }
+    }
+    this.ksBufferCache.set(key, audioBuf);
+    return audioBuf;
   }
 
   private playFallbackPluck(
@@ -344,6 +406,22 @@ export class MultiBusSynthEngine {
     stringIndex?: 0 | 1 | 2 | 3
   ): void {
     const start = Math.max(this.ctx.currentTime, whenCtxSec);
+
+    if (this.supportsKarplusStrongBuffers()) {
+      const buf = this.getOrCreateKarplusBuffer(midi, durationSec, stringIndex);
+      const src = this.ctx.createBufferSource();
+      const env = this.ctx.createGain();
+      src.buffer = buf;
+
+      env.gain.setValueAtTime(0.0001, start);
+      env.gain.linearRampToValueAtTime(Math.max(0.001, peakGain), start + 0.002);
+
+      src.connect(env);
+      env.connect(destination);
+      src.start(start);
+      return;
+    }
+
     const freq = midiToHz(midi);
 
     // Subtle per-string brightness scaling (C warmest -> A brightest)
@@ -470,5 +548,6 @@ export class MultiBusSynthEngine {
       }
     });
     this.loadedInstruments.clear();
+    this.ksBufferCache.clear();
   }
 }

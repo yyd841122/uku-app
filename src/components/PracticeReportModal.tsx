@@ -29,6 +29,15 @@ export function PracticeReportModal({
         ? 'text-amber-300'
         : 'text-rose-400';
 
+  const passRate = report.passRate ?? report.chordScore;
+  const coverageRate = report.coverageRate ?? report.continuityScore;
+  const passRateColor =
+    passRate >= 85
+      ? 'text-emerald-300'
+      : passRate >= 70
+        ? 'text-amber-300'
+        : 'text-rose-400';
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/80 p-4 backdrop-blur-sm"
@@ -82,6 +91,65 @@ export function PracticeReportModal({
           </div>
         </div>
 
+        {/* H6 Pass Rate vs Coverage Rate + Grade Breakdown */}
+        <div
+          data-testid="report-pass-coverage-row"
+          className="mt-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5"
+        >
+          <div className="grid grid-cols-2 gap-3">
+            <div className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-slate-900/70 px-3 py-2">
+              <div>
+                <div className="text-xs font-semibold text-slate-200">合格率（弹准弹对）</div>
+                <div className="text-[11px] text-slate-400">不含弹错与漏拍</div>
+              </div>
+              <span
+                data-testid="report-pass-rate"
+                className={`font-mono text-xl font-extrabold ${passRateColor}`}
+              >
+                {passRate}%
+              </span>
+            </div>
+            <div className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-slate-900/70 px-3 py-2">
+              <div>
+                <div className="text-xs font-semibold text-slate-200">覆盖率（踩上节拍）</div>
+                <div className="text-[11px] text-slate-400">只要弹响计入覆盖</div>
+              </div>
+              <span
+                data-testid="report-coverage-rate"
+                className="font-mono text-xl font-extrabold text-sky-300"
+              >
+                {coverageRate}%
+              </span>
+            </div>
+          </div>
+
+          {report.gradeCounts && (
+            <div
+              data-testid="report-grade-counts"
+              className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px] font-mono font-semibold"
+            >
+              <span className="rounded-md bg-emerald-500/20 px-2 py-0.5 text-emerald-300">
+                准 {report.gradeCounts.perfect}
+              </span>
+              <span className="rounded-md bg-sky-500/20 px-2 py-0.5 text-sky-300">
+                良 {report.gradeCounts.good}
+              </span>
+              <span className="rounded-md bg-amber-500/20 px-2 py-0.5 text-amber-300">
+                早 {report.gradeCounts.early}
+              </span>
+              <span className="rounded-md bg-orange-500/20 px-2 py-0.5 text-orange-300">
+                晚 {report.gradeCounts.late}
+              </span>
+              <span className="rounded-md bg-rose-500/20 px-2 py-0.5 text-rose-300">
+                错 {report.gradeCounts.wrong}
+              </span>
+              <span className="rounded-md bg-slate-700/80 px-2 py-0.5 text-slate-300">
+                漏 {report.gradeCounts.miss}
+              </span>
+            </div>
+          )}
+        </div>
+
         {/* Section Heatmap */}
         {report.sectionScores.length > 0 && (
           <div className="mt-6">
@@ -92,40 +160,46 @@ export function PracticeReportModal({
                   sec.totalEvents > 0
                     ? Math.round((sec.hitCount / sec.totalEvents) * 100)
                     : 0;
-                const barColor = sec.isWeakSpot
+                const secPassRate = sec.passRate ?? hitPct;
+                const secCoverageRate = sec.coverageRate ?? hitPct;
+                const isRed = sec.isWeakSpot || secPassRate < 70;
+                const barColor = isRed
                   ? 'bg-rose-500'
-                  : hitPct >= 85
+                  : secPassRate >= 85
                     ? 'bg-emerald-500'
                     : 'bg-amber-400';
+                const textColor = isRed
+                  ? 'text-rose-300'
+                  : secPassRate >= 85
+                    ? 'text-emerald-300'
+                    : 'text-amber-300';
 
                 return (
                   <div
                     key={sec.sectionId}
+                    data-testid={`section-card-${sec.sectionId}`}
                     className={`rounded-xl border p-3 ${
-                      sec.isWeakSpot
+                      isRed
                         ? 'border-rose-500/40 bg-rose-500/10'
                         : 'border-slate-800 bg-slate-950/50'
                     }`}
                   >
-                    <div className="flex items-center justify-between text-xs">
+                    <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-slate-100">
                         {sec.sectionName}{' '}
                         <span className="font-normal text-slate-400">
                           (第 {sec.startBar}–{sec.endBar} 小节)
                         </span>
                       </span>
-                      <span
-                        className={`font-mono font-bold ${
-                          sec.isWeakSpot ? 'text-rose-300' : 'text-emerald-300'
-                        }`}
-                      >
-                        {hitPct}%
+                      <span className={`font-mono text-[11px] font-bold ${textColor}`}>
+                        合格 {secPassRate}% · 覆盖 {secCoverageRate}%
                       </span>
                     </div>
                     <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
                       <div
+                        data-testid={`section-bar-${sec.sectionId}`}
                         className={`h-full rounded-full transition-all ${barColor}`}
-                        style={{ width: `${hitPct}%` }}
+                        style={{ width: `${secPassRate}%` }}
                       />
                     </div>
                   </div>

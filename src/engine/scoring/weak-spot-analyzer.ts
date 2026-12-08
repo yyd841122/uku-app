@@ -2,6 +2,7 @@ import type {
   ChordEvent,
   ChordTransitionBottleneck,
   EventJudgement,
+  GradeCounts,
   JudgementGrade,
   ReinforceConfig,
   SectionScore,
@@ -35,6 +36,85 @@ export function rhythmPointsForGrade(grade: JudgementGrade, absOffsetMs: number)
     case 'miss':
       return 0;
   }
+}
+
+export function computeGradeCounts(
+  judgements: readonly EventJudgement[]
+): GradeCounts {
+  let perfect = 0;
+  let good = 0;
+  let early = 0;
+  let late = 0;
+  let wrong = 0;
+  let miss = 0;
+
+  for (const j of judgements) {
+    switch (j.grade) {
+      case 'perfect':
+        perfect += 1;
+        break;
+      case 'good':
+        good += 1;
+        break;
+      case 'early':
+        early += 1;
+        break;
+      case 'late':
+        late += 1;
+        break;
+      case 'wrong_chord':
+      case 'wrong_note':
+        wrong += 1;
+        break;
+      case 'miss':
+        miss += 1;
+        break;
+    }
+  }
+
+  return { perfect, good, early, late, wrong, miss };
+}
+
+export function computePassAndCoverage(judgements: readonly EventJudgement[]): {
+  readonly total: number;
+  readonly coveredCount: number;
+  readonly coverageRate: number;
+  readonly passCount: number;
+  readonly passRate: number;
+  readonly wrongCount: number;
+  readonly missCount: number;
+  readonly gradeCounts: GradeCounts;
+} {
+  const gradeCounts = computeGradeCounts(judgements);
+  const total = judgements.length;
+  if (total === 0) {
+    return {
+      total: 0,
+      coveredCount: 0,
+      coverageRate: 0,
+      passCount: 0,
+      passRate: 0,
+      wrongCount: 0,
+      missCount: 0,
+      gradeCounts,
+    };
+  }
+
+  const coveredCount = total - gradeCounts.miss;
+  const passCount = total - gradeCounts.miss - gradeCounts.wrong;
+  const coverageRate = Math.round((coveredCount / total) * 100);
+  const passRate = Math.round((passCount / total) * 100);
+
+  return {
+    total,
+    coveredCount,
+    coverageRate,
+    passCount,
+    passRate,
+    wrongCount: gradeCounts.wrong,
+    missCount: gradeCounts.miss,
+    gradeCounts,
+  };
 }
 
 export function computeAggregateScores(
@@ -281,6 +361,7 @@ export function analyzeWeakSpots(
     }
 
     const secAgg = computeAggregateScores(sectionJudgements);
+    const secRates = computePassAndCoverage(sectionJudgements);
     const hitAccuracy = Math.round((hitCount / sectionJudgements.length) * 100);
     const isWeakSpot = hitAccuracy < 75 || maxConsecutiveErrors >= 2;
 
@@ -296,6 +377,12 @@ export function analyzeWeakSpots(
       overallScore: secAgg.overallScore,
       maxConsecutiveErrors,
       isWeakSpot,
+      coveredCount: secRates.coveredCount,
+      coverageRate: secRates.coverageRate,
+      passCount: secRates.passCount,
+      passRate: secRates.passRate,
+      wrongCount: secRates.wrongCount,
+      missCount: secRates.missCount,
     };
     sectionScores.push(scoreEntry);
 
@@ -357,6 +444,8 @@ export function analyzeWeakSpots(
   // Sort weakest section first
   weakSpots.sort((a, b) => a.accuracy - b.accuracy);
 
+  const overallRates = computePassAndCoverage(judgements);
+
   return {
     songId: song.id,
     overallScore: aggregate.overallScore,
@@ -366,5 +455,8 @@ export function analyzeWeakSpots(
     sectionScores,
     weakSpots,
     bottlenecks,
+    passRate: overallRates.passRate,
+    coverageRate: overallRates.coverageRate,
+    gradeCounts: overallRates.gradeCounts,
   };
 }

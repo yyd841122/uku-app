@@ -43,6 +43,7 @@ export class MicEngine implements IMicEngine {
 
   private expectedChordSymbol: string | null = null;
   private expectedChordTimeSec: number | null = null;
+  private songChords: readonly string[] | null = null;
   private expectedTabEvent: TabEvent | null = null;
 
   // Post-onset sustain capture: wait ~30ms past transient, then evaluate sustain frame
@@ -335,6 +336,17 @@ export class MicEngine implements IMicEngine {
     this.expectedChordTimeSec = expectedTimeSec ?? null;
   }
 
+  setSongChords(symbols: readonly string[] | null): void {
+    if (!symbols || symbols.length === 0) {
+      this.songChords = null;
+      return;
+    }
+    const dedup = Array.from(
+      new Set(symbols.map((s) => s.trim()).filter((s) => s.length > 0))
+    );
+    this.songChords = dedup.length > 0 ? dedup : null;
+  }
+
   setExpectedTabEvent(event: TabEvent | null): void {
     const prevId = this.expectedTabEvent?.id ?? null;
     const nextId = event?.id ?? null;
@@ -449,7 +461,9 @@ export class MicEngine implements IMicEngine {
             this.pendingOnset = null;
 
             const chroma = computeChroma(pcm, sampleRate);
-            const match = matchChord(chroma, pending.expectedSymbol);
+            const match = matchChord(chroma, pending.expectedSymbol, 0.55, {
+              allowedSymbols: this.songChords,
+            });
             const timingOffsetMs =
               pending.expectedTimeSec !== null
                 ? Math.round((pending.songTimeSec - pending.expectedTimeSec) * 1000)
@@ -631,6 +645,10 @@ export function useMicEngine(options: MicEngineOptions = {}): UseMicEngineResult
     engineRef.current!.setExpectedChord(symbol, expectedTimeSec);
   }, []);
 
+  const setSongChords = useCallback((symbols: readonly string[] | null) => {
+    engineRef.current!.setSongChords(symbols);
+  }, []);
+
   const setExpectedTabEvent = useCallback((event: TabEvent | null) => {
     engineRef.current!.setExpectedTabEvent(event);
   }, []);
@@ -666,6 +684,7 @@ export function useMicEngine(options: MicEngineOptions = {}): UseMicEngineResult
       stop,
       updateConfig,
       setExpectedChord,
+      setSongChords,
       setExpectedTabEvent,
       onTunerReading,
       onStrumOnset,
@@ -684,6 +703,7 @@ export function useMicEngine(options: MicEngineOptions = {}): UseMicEngineResult
       stop,
       updateConfig,
       setExpectedChord,
+      setSongChords,
       setExpectedTabEvent,
       onTunerReading,
       onStrumOnset,

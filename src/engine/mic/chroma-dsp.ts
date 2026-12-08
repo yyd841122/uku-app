@@ -31,6 +31,156 @@ export function nextPowerOfTwo(n: number): number {
 }
 
 /**
+ * Remove DC offset from a PCM buffer by subtracting its sample mean.
+ * Returns a new Float32Array without mutating the input.
+ */
+export function removeDcOffset(pcm: Float32Array): Float32Array {
+  const n = pcm.length;
+  const out = new Float32Array(n);
+  if (n === 0) return out;
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    sum += pcm[i];
+  }
+  const mean = sum / n;
+  for (let i = 0; i < n; i++) {
+    out[i] = pcm[i] - mean;
+  }
+  return out;
+}
+
+/**
+ * Second-order IIR Biquad filter (Audio EQ Cookbook, Direct Form II Transposed).
+ * Used in speaker mode to reject low-frequency rumble (<150Hz) and pure-tone
+ * metronome clicks (880Hz / 1320Hz) by >= 40 dB.
+ */
+export class BiquadFilter {
+  private readonly b0: number;
+  private readonly b1: number;
+  private readonly b2: number;
+  private readonly a1: number;
+  private readonly a2: number;
+  private z1 = 0;
+  private z2 = 0;
+
+  private constructor(b0: number, b1: number, b2: number, a1: number, a2: number) {
+    this.b0 = b0;
+    this.b1 = b1;
+    this.b2 = b2;
+    this.a1 = a1;
+    this.a2 = a2;
+  }
+
+  static highpass(freqHz: number, sampleRate: number, q = 0.707): BiquadFilter {
+    const safeSr = Math.max(1000, sampleRate);
+    const safeFreq = Math.max(1, Math.min(safeSr * 0.45, freqHz));
+    const safeQ = Math.max(0.1, q);
+    const w = (2 * Math.PI * safeFreq) / safeSr;
+    const cw = Math.cos(w);
+    const sw = Math.sin(w);
+    const alpha = sw / (2 * safeQ);
+    const b0 = (1 + cw) / 2;
+    const b1 = -(1 + cw);
+    const b2 = (1 + cw) / 2;
+    const a0 = 1 + alpha;
+    const a1 = -2 * cw;
+    const a2 = 1 - alpha;
+    return new BiquadFilter(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+  }
+
+  static notch(freqHz: number, sampleRate: number, q = 7): BiquadFilter {
+    const safeSr = Math.max(1000, sampleRate);
+    const safeFreq = Math.max(1, Math.min(safeSr * 0.45, freqHz));
+    const safeQ = Math.max(0.1, q);
+    const w = (2 * Math.PI * safeFreq) / safeSr;
+    const cw = Math.cos(w);
+    const sw = Math.sin(w);
+    const alpha = sw / (2 * safeQ);
+    const b0 = 1.0;
+    const b1 = -2 * cw;
+    const b2 = 1.0;
+    const a0 = 1 + alpha;
+    const a1 = -2 * cw;
+    const a2 = 1 - alpha;
+    return new BiquadFilter(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+  }
+
+  processInPlace(buf: Float32Array): void {
+    let z1 = this.z1;
+    let z2 = this.z2;
+    const { b0, b1, b2, a1, a2 } = this;
+    for (let i = 0; i < buf.length; i++) {
+      const x = buf[i];
+      const y = b0 * x + z1;
+      z1 = b1 * x - a1 * y + z2;
+      z2 = b2 * x - a2 * y;
+      buf[i] = y;
+    }
+    this.z1 = z1;
+    this.z2 = z2;
+  }
+
+  process(input: Float32Array): Float32Array {
+    const out = new Float32Array(input.length);
+    out.set(input);
+    this.processInPlace(out);
+    return out;
+  }
+
+  reset(): void {
+    this.z1 = 0;
+    this.z2 = 0;
+  }
+}
+
+/**
+ * Speaker-mode front-end filter chain:
+ * removeDcOffset -> Highpass 150Hz (Q=0.707) -> Notch 880Hz (Q=7) -> Notch 1320Hz (Q=7).
+ * Rebuilds filter coefficients automatically if sampleRate changes.
+ */
+export class SpeakerPreprocessChain {
+  private configuredSampleRate = 0;
+  private hp: BiquadFilter | null = null;
+  private notch880: BiquadFilter | null = null;
+  private notch1320: BiquadFilter | null = null;
+
+  constructor(sampleRate?: number) {
+    if (sampleRate && sampleRate > 0) {
+      this.configure(sampleRate);
+    }
+  }
+
+  private configure(sampleRate: number): void {
+    this.configuredSampleRate = sampleRate;
+    this.hp = BiquadFilter.highpass(150, sampleRate, 0.707);
+    this.notch880 = BiquadFilter.notch(880, sampleRate, 7);
+    this.notch1320 = BiquadFilter.notch(1320, sampleRate, 7);
+  }
+
+  process(pcm: Float32Array, sampleRate: number): Float32Array {
+    if (
+      !this.hp ||
+      !this.notch880 ||
+      !this.notch1320 ||
+      this.configuredSampleRate !== sampleRate
+    ) {
+      this.configure(sampleRate);
+    }
+    const out = removeDcOffset(pcm);
+    this.hp!.processInPlace(out);
+    this.notch880!.processInPlace(out);
+    this.notch1320!.processInPlace(out);
+    return out;
+  }
+
+  reset(): void {
+    this.hp?.reset();
+    this.notch880?.reset();
+    this.notch1320?.reset();
+  }
+}
+
+/**
  * In-place iterative Radix-2 Cooley-Tukey FFT.
  * `real` and `imag` must have the same power-of-2 length.
  */
@@ -136,12 +286,16 @@ export function computeChroma(
   // Use 4096-point zero-padded FFT for ~10.7Hz bin spacing at 44.1kHz (clean separation of C4..A4)
   const minFftSize = options.minFftSize ?? 4096;
 
-  const { magnitudes, fftSize } = computeMagnitudeSpectrum(pcm, minFftSize);
+  // Remove DC offset before FFT to avoid low-frequency leakage
+  const dcFree = removeDcOffset(pcm);
+  const { magnitudes, fftSize } = computeMagnitudeSpectrum(dcFree, minFftSize);
   const chroma = new Float32Array(12);
   const binHz = sampleRate / fftSize;
 
   const minBin = Math.max(1, Math.floor(minFreqHz / binHz));
   const maxBin = Math.min(magnitudes.length - 1, Math.ceil(maxFreqHz / binHz));
+  const gaussSigma = 0.35;
+  const twoSigmaSq = 2 * gaussSigma * gaussSigma;
 
   for (let k = minBin; k <= maxBin; k++) {
     const mag = magnitudes[k];
@@ -167,17 +321,22 @@ export function computeChroma(
     if (freq < minFreqHz || freq > maxFreqHz) continue;
 
     const midiFloat = 69 + 12 * Math.log2(freq / 440);
-    const nearestMidi = Math.round(midiFloat);
-    const semitoneDist = Math.abs(midiFloat - nearestMidi);
-    if (semitoneDist > 0.45) continue;
+    // Gaussian soft assignment across the two nearest pitch classes (sigma = 0.5 semitones)
+    const pcFloat = ((midiFloat % 12) + 12) % 12;
+    const lower = Math.floor(pcFloat) % 12;
+    const upper = (lower + 1) % 12;
+    const frac = pcFloat - Math.floor(pcFloat);
 
-    const pitchClass = ((nearestMidi % 12) + 12) % 12;
+    const wLower = Math.exp(-(frac * frac) / twoSigmaSq);
+    const wUpper = Math.exp(-((1 - frac) * (1 - frac)) / twoSigmaSq);
+
     // Slightly favor fundamental register (240Hz - 950Hz) over high harmonics
     const registerWeight = freq <= 950 ? 1.0 : 0.45;
     const peakBoost = isLocalPeak ? 1.5 : 0.35;
-    const centerWeight = Math.cos(semitoneDist * Math.PI);
-    const energy = mag * mag * registerWeight * peakBoost * Math.max(0, centerWeight);
-    chroma[pitchClass] += energy;
+    const baseEnergy = mag * mag * registerWeight * peakBoost;
+
+    chroma[lower] += baseEnergy * wLower;
+    chroma[upper] += baseEnergy * wUpper;
   }
 
   // L2 normalize
@@ -226,6 +385,7 @@ export class SpectralFluxOnsetDetector {
   private readonly historySize: number;
   private readonly refractoryMs: number;
   private minRms: number;
+  private readonly speakerChain = new SpeakerPreprocessChain();
 
   constructor(config: OnsetDetectorConfig = {}) {
     this.audioMode = config.audioMode ?? 'speaker';
@@ -239,22 +399,54 @@ export class SpectralFluxOnsetDetector {
   setAudioMode(mode: AudioCaptureMode): void {
     this.audioMode = mode;
     this.minRms = mode === 'speaker' ? 0.025 : 0.012;
+    this.speakerChain.reset();
   }
 
   reset(): void {
     this.prevMagnitudes = null;
     this.fluxHistory.length = 0;
     this.lastOnsetTimeMs = -Infinity;
+    this.speakerChain.reset();
   }
 
   processFrame(pcm: Float32Array, sampleRate: number, timestampMs: number): OnsetCheckResult {
-    let sumSq = 0;
-    for (let i = 0; i < pcm.length; i++) {
-      sumSq += pcm[i] * pcm[i];
-    }
-    const rms = pcm.length > 0 ? Math.sqrt(sumSq / pcm.length) : 0;
+    // In speaker mode, reject DC, <150Hz rumble, and 880/1320Hz metronome bleed on a copy
+    const working =
+      this.audioMode === 'speaker'
+        ? this.speakerChain.process(pcm, sampleRate)
+        : pcm;
 
-    const { magnitudes, fftSize } = computeMagnitudeSpectrum(pcm, 2048);
+    let sumSq = 0;
+    for (let i = 0; i < working.length; i++) {
+      sumSq += working[i] * working[i];
+    }
+    const rms = working.length > 0 ? Math.sqrt(sumSq / working.length) : 0;
+
+    // Intra-frame sustain gate (speaker mode): split into 4 sub-windows and require >= 2
+    // sub-windows above minRms * 0.45 so short (<12ms) impulse clicks are rejected while
+    // real ukulele strums trigger on a single frame.
+    let passesSustainGate = true;
+    if (this.audioMode === 'speaker' && working.length >= 4) {
+      const subWinCount = 4;
+      const subLen = Math.floor(working.length / subWinCount);
+      const subThreshold = this.minRms * 0.45;
+      let activeSubWindows = 0;
+      for (let w = 0; w < subWinCount; w++) {
+        const start = w * subLen;
+        const end = w === subWinCount - 1 ? working.length : start + subLen;
+        let subSumSq = 0;
+        for (let i = start; i < end; i++) {
+          subSumSq += working[i] * working[i];
+        }
+        const subRms = Math.sqrt(subSumSq / Math.max(1, end - start));
+        if (subRms >= subThreshold) {
+          activeSubWindows += 1;
+        }
+      }
+      passesSustainGate = activeSubWindows >= 2;
+    }
+
+    const { magnitudes, fftSize } = computeMagnitudeSpectrum(working, 2048);
     const binHz = sampleRate / fftSize;
     const minBin = Math.max(1, Math.floor(this.minFreqHz / binHz));
     const maxBin = Math.min(magnitudes.length - 1, Math.ceil(this.maxFreqHz / binHz));
@@ -284,6 +476,7 @@ export class SpectralFluxOnsetDetector {
     const canTrigger = timestampMs - this.lastOnsetTimeMs >= this.refractoryMs;
     const isOnset =
       canTrigger &&
+      passesSustainGate &&
       rms >= this.minRms &&
       this.fluxHistory.length >= 4 &&
       flux > threshold;
