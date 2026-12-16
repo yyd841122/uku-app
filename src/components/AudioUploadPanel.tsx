@@ -24,7 +24,9 @@ import type {
   UkuSong,
 } from '../contracts';
 import { HybridTranscriptionService } from '../engine/transcription';
+import { evaluateScoreHealth } from '../engine/score/score-health';
 import { deleteSongAudioStems } from '../storage/practice-db';
+import { ScoreHealthBadge } from './ScoreHealthBadge';
 
 export interface AudioUploadPanelProps {
   readonly onSongReady: (song: UkuSong) => Promise<void>;
@@ -309,6 +311,11 @@ export function AudioUploadPanel({
     return seq;
   }, [reviewedSong]);
 
+  const reviewedHealth = useMemo(
+    () => (reviewedSong ? evaluateScoreHealth(reviewedSong) : null),
+    [reviewedSong]
+  );
+
   return (
     <section
       data-testid="audio-upload-panel"
@@ -513,12 +520,15 @@ export function AudioUploadPanel({
       {/* Step 2: Pre-Save Review Step */}
       {reviewedSong && result && (
         <div data-testid="audio-review-step" className="mt-4 space-y-4">
-          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-            <span>
-              解析完成（引擎：{result.engineUsed === 'sidecar' ? 'GPU Sidecar' : '浏览器离线 DSP'}
-              ，已缓存 {result.stemsSaved.length} 条音轨）— 请确认曲目信息后保存：
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+              <span>
+                解析完成（引擎：{result.engineUsed === 'sidecar' ? 'GPU Sidecar' : '浏览器离线 DSP'}
+                ，已缓存 {result.stemsSaved.length} 条音轨）— 请确认曲目信息后保存：
+              </span>
+            </div>
+            {reviewedHealth && <ScoreHealthBadge report={reviewedHealth} />}
           </div>
 
           {/* Editable Title & Artist */}

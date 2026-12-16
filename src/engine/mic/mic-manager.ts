@@ -13,7 +13,7 @@ import {
 import { computeChroma, SpectralFluxOnsetDetector } from './chroma-dsp';
 import { matchChord } from './chord-matcher';
 import { matchPluckedNote } from './note-matcher';
-import { analyzeTunerFrame } from './tuner-mpm';
+import { analyzeTunerFrame, MedianPitchFilter } from './tuner-mpm';
 
 export interface MicEngineOptions {
   /** Optional supplier returning current song timeline position in seconds. */
@@ -39,6 +39,7 @@ export class MicEngine implements IMicEngine {
   private startGeneration = 0;
 
   private readonly onsetDetector: SpectralFluxOnsetDetector;
+  private readonly tunerFilter = new MedianPitchFilter();
   private readonly getSongTimeSec: () => number;
 
   private expectedChordSymbol: string | null = null;
@@ -222,6 +223,7 @@ export class MicEngine implements IMicEngine {
       this.audioContext = audioCtx;
       this.sourceNode = source;
       this.onsetDetector.reset();
+      this.tunerFilter.reset();
 
       if (!workletAttached) {
         // Graceful fallback for older browsers or test environments without AudioWorklet
@@ -295,6 +297,7 @@ export class MicEngine implements IMicEngine {
     this.lastContinuousNoteCheckMs = 0;
     this.lastMatchedMidis = [];
     this.sustainGateActive = false;
+    this.tunerFilter.reset();
     if (resetStatus) {
       this._status = 'idle';
       this.notifyState();
@@ -306,6 +309,9 @@ export class MicEngine implements IMicEngine {
     const next = this.mergeConfig(prev, patch);
     this._config = next;
     this.onsetDetector.setAudioMode(next.audioMode);
+    if (prev.tuning !== next.tuning || prev.a4Hz !== next.a4Hz) {
+      this.tunerFilter.reset();
+    }
     this.notifyState();
 
     const needsRestart =
@@ -398,12 +404,29 @@ export class MicEngine implements IMicEngine {
 
     // 1. Tuner analysis (only run if tuner listeners are subscribed)
     if (this.tunerListeners.size > 0) {
-      const reading = analyzeTunerFrame(pcm, sampleRate, {
+      const rawReading = analyzeTunerFrame(pcm, sampleRate, {
         tuning: this._config.tuning,
+        a4Hz: this._config.a4Hz,
         timestampMs: nowMs,
       });
-      for (const listener of this.tunerListeners) {
-        listener(reading);
+      if (rawReading.frequencyHz <= 0) {
+        this.tunerFilter.pushAndGet(rawReading, {
+          tuning: this._config.tuning,
+          a4Hz: this._config.a4Hz,
+        });
+        for (const listener of this.tunerListeners) {
+          listener(rawReading);
+        }
+      } else {
+        const smoothed = this.tunerFilter.pushAndGet(rawReading, {
+          tuning: this._config.tuning,
+          a4Hz: this._config.a4Hz,
+        });
+        if (smoothed) {
+          for (const listener of this.tunerListeners) {
+            listener(smoothed);
+          }
+        }
       }
     }
 

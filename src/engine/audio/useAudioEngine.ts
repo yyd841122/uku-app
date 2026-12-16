@@ -7,6 +7,7 @@ import {
   type MixerState,
   type PlaybackState,
   type PlaybackStatus,
+  type SongAudioStems,
   type TabEvent,
   type UkuSong,
   type UkuleleVoicing,
@@ -47,6 +48,21 @@ function initialMixerForSong(song: UkuSong | null): MixerState {
     ...DEFAULT_MIXER_STATE,
     originalEnabled: !songHasSeparatedStems(song),
   };
+}
+
+/**
+ * Stable fingerprint of the IndexedDB stems a song refers to. Two song objects with the same id
+ * and the same fingerprint are the same audio source, however much their notes differ.
+ */
+function getAudioStemsSignature(stems: SongAudioStems | undefined): string {
+  if (!stems) return '';
+  return JSON.stringify([
+    stems.originalKey ?? null,
+    stems.vocalsKey ?? null,
+    stems.accompanimentKey ?? null,
+    stems.drumsKey ?? null,
+    stems.bassKey ?? null,
+  ]);
 }
 
 /**
@@ -115,6 +131,14 @@ export function useAudioEngine(song: UkuSong | null): IAudioEngine {
   const countInActiveRef = useRef<boolean>(false);
   const statusRef = useRef<PlaybackStatus>(song ? 'ready' : 'idle');
   const prevClockTimeRef = useRef<number>(0);
+
+  // Which song is playing is decided by its identity, not its object: tap-to-edit hands over a new
+  // object for the same song on every click and must not be mistaken for a song switch.
+  const songId = song?.id ?? null;
+  const audioStemsSignature = getAudioStemsSignature(song?.tracks.audioStems);
+  // Set before the first run and by the reset effect's cleanup (song switch / remount); the hot-update
+  // effect consumes it, so a hot update never lands on top of a full reset.
+  const hotUpdateSkipOnceRef = useRef(true);
 
   const [state, setState] = useState<PlaybackState>(() => ({
     status: song ? 'ready' : 'idle',
@@ -408,9 +432,11 @@ export function useAudioEngine(song: UkuSong | null): IAudioEngine {
     return { ctx, clock, synth, scheduler };
   }, [startCountIn, syncClockLoopBoundary]);
 
-  // Reset playback state & hydrate multi-stem audio player whenever song changes
+  // Reset playback state & hydrate multi-stem audio player whenever the song identity changes.
+  // Keyed on identity (not the object), so it reads the newest object through songRef.
   useEffect(() => {
     let cancelled = false;
+    const song = songRef.current;
     cancelCountIn();
     isPlayingRef.current = false;
     statusRef.current = song ? 'ready' : 'idle';
@@ -474,13 +500,56 @@ export function useAudioEngine(song: UkuSong | null): IAudioEngine {
 
     return () => {
       cancelled = true;
+      hotUpdateSkipOnceRef.current = true;
       cancelCountIn();
       isPlayingRef.current = false;
       stemPlayerRef.current?.dispose();
       stemPlayerRef.current = null;
       hasLoadedStemsRef.current = false;
     };
-  }, [song, cancelCountIn]);
+  }, [songId, audioStemsSignature, cancelCountIn]);
+
+  // Lightweight same-song hot update (a tap-to-edit revision of the current song): refresh only
+  // what an edit can change. Playhead, A-B loop, mixer and the stems already loaded stay as they are.
+  useEffect(() => {
+    if (hotUpdateSkipOnceRef.current) {
+      hotUpdateSkipOnceRef.current = false;
+      return;
+    }
+    if (!song) return;
+
+    // While a transition count-in guards an A-B loop, syncClockLoopBoundary pins the clock to the
+    // loop end so playback "ends" there; the song duration must not overwrite that.
+    const loop = loopRef.current;
+    const loopPinsClockEnd =
+      loop !== null &&
+      loop.enabled &&
+      loop.endSec > loop.startSec &&
+      loopCountInEnabledRef.current;
+    if (!loopPinsClockEnd) {
+      clockRef.current?.setDuration(song.meta.durationSec);
+    }
+    schedulerRef.current?.setSong(song);
+
+    const durationSec = song.meta.durationSec;
+    setState((prev) => {
+      const t = clockRef.current?.getSongTimeSec() ?? prev.currentTimeSec;
+      const { sectionId, chordEventId } = findActiveIds(song, t);
+      if (
+        prev.durationSec === durationSec &&
+        prev.activeSectionId === sectionId &&
+        prev.activeChordEventId === chordEventId
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        durationSec,
+        activeSectionId: sectionId,
+        activeChordEventId: chordEventId,
+      };
+    });
+  }, [song]);
 
   // Low-frequency UI clock sync (~10Hz) while playing — Canvas uses getCurrentTimeSec() at 60fps
   useEffect(() => {

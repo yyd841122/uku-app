@@ -19,6 +19,8 @@ export interface MicConfig {
   /** Measured round-trip latency offset in milliseconds, subtracted from detection timestamps. */
   readonly calibrationOffsetMs: number;
   readonly tuning: TuningMode;
+  /** Concert pitch A4 reference frequency in Hz (430..450, default 440). */
+  readonly a4Hz?: number;
 }
 
 export const DEFAULT_MIC_CONFIG: Readonly<MicConfig> = {
@@ -28,6 +30,7 @@ export const DEFAULT_MIC_CONFIG: Readonly<MicConfig> = {
   noiseSuppression: false,
   calibrationOffsetMs: 0,
   tuning: 'high-g',
+  a4Hz: 440,
 };
 
 export type MicStatus =

@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Play, Search, Shuffle, Square, Volume2 } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Lightbulb, Play, Search, Shuffle, Square, Volume2 } from 'lucide-react';
 import type { DifficultyLevel, UkuleleVoicing } from '../contracts';
-import { CHORDS_DB } from '../data/chords-db';
+import {
+  CHORD_SYMBOL_COUNT,
+  CHORDS_DB,
+  COMMON_CHORD_SYMBOLS,
+  getAllVoicingsForSymbol,
+  getChordVoicing,
+  getEnharmonicSymbol,
+  getUniqueChordSymbols,
+} from '../data/chords-db';
+import { getChordTip } from '../data/chord-tips';
 import { useAudioEngine } from '../engine/audio/useAudioEngine';
 import { ChordDiagramSvg } from '../components/ChordDiagramSvg';
+
+const PAGE_SIZE = 60;
 
 export interface ChordsPageProps {
   readonly initialSwitchChords?: readonly string[] | null;
@@ -17,8 +28,11 @@ export function ChordsPage({
   const [tab, setTab] = useState<'library' | 'switch'>(
     initialSwitchChords && initialSwitchChords.length >= 2 ? 'switch' : 'library'
   );
+  const [libraryScope, setLibraryScope] = useState<'common' | 'all'>('common');
   const [search, setSearch] = useState('');
   const [difficulty, setDifficulty] = useState<'all' | DifficultyLevel>('all');
+  const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+  const [voicingIndexBySymbol, setVoicingIndexBySymbol] = useState<Record<string, number>>({});
   const [activePreviewId, setActivePreviewId] = useState<string | null>(null);
 
   // Chord switch trainer state
@@ -61,34 +75,58 @@ export function ChordsPage({
     [audioEngine]
   );
 
-  // Deduplicated list of unique chord symbols for the switch trainer selector
+  // Deduplicated list of common chord symbols (+ any selected) for the switch trainer selector
   const uniqueSwitchChords = useMemo(() => {
-    const seen = new Set<string>();
-    const list: UkuleleVoicing[] = [];
-    for (const v of CHORDS_DB) {
-      if (!seen.has(v.symbol)) {
-        seen.add(v.symbol);
-        list.push(v);
-      }
-    }
-    return list;
-  }, []);
+    const symbols = Array.from(new Set([...COMMON_CHORD_SYMBOLS, ...selectedSymbols]));
+    return symbols
+      .map((sym) => getChordVoicing(sym))
+      .filter((v): v is UkuleleVoicing => v !== undefined);
+  }, [selectedSymbols]);
 
-  const filteredChords = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return CHORDS_DB.filter((c) => {
-      if (difficulty !== 'all' && c.difficulty !== difficulty) return false;
-      if (!q) return true;
-      return (
-        c.symbol.toLowerCase().includes(q) ||
-        c.name.toLowerCase().includes(q)
-      );
-    });
-  }, [search, difficulty]);
+  const allUniqueSymbols = useMemo(() => getUniqueChordSymbols(), []);
+
+  // Reset pagination when filters change
+  useEffect(() => {
+    setVisibleLimit(PAGE_SIZE);
+  }, [libraryScope, search, difficulty]);
+
+  // Group by unique chord symbol so 552+ chords never stall SVG rendering
+  const filteredChordGroups = useMemo(() => {
+    const qRaw = search.trim();
+    const q = qRaw.toLowerCase();
+    const enhQ = qRaw ? getEnharmonicSymbol(qRaw)?.toLowerCase() ?? null : null;
+    // When user types a search query, search across ALL 552 chords automatically
+    const sourceSymbols = q || libraryScope === 'all' ? allUniqueSymbols : COMMON_CHORD_SYMBOLS;
+
+    const groups: { readonly symbol: string; readonly voicings: readonly UkuleleVoicing[] }[] = [];
+    for (const sym of sourceSymbols) {
+      const voicings = getAllVoicingsForSymbol(sym);
+      if (voicings.length === 0) continue;
+      if (difficulty !== 'all' && !voicings.some((v) => v.difficulty === difficulty)) {
+        continue;
+      }
+      if (q) {
+        const symLower = sym.toLowerCase();
+        const nameLower = voicings[0].name.toLowerCase();
+        const matches =
+          symLower.includes(q) ||
+          nameLower.includes(q) ||
+          (enhQ !== null && symLower.includes(enhQ));
+        if (!matches) continue;
+      }
+      groups.push({ symbol: sym, voicings });
+    }
+    return groups;
+  }, [libraryScope, search, difficulty, allUniqueSymbols]);
+
+  const visibleChordGroups = useMemo(
+    () => filteredChordGroups.slice(0, visibleLimit),
+    [filteredChordGroups, visibleLimit]
+  );
 
   const selectedVoicings = useMemo(() => {
     return selectedSymbols
-      .map((sym) => CHORDS_DB.find((c) => c.symbol === sym))
+      .map((sym) => getChordVoicing(sym))
       .filter((v): v is UkuleleVoicing => v !== undefined);
   }, [selectedSymbols]);
 
@@ -141,7 +179,7 @@ export function ChordsPage({
         <div>
           <h1 className="text-2xl font-extrabold text-slate-50">和弦库与切换专项训练</h1>
           <p className="mt-1 text-xs text-slate-400">
-            收录 {CHORDS_DB.length} 个常用尤克里里指型，点击卡片试听和弦，或进入节拍器循环切换训练。
+            收录 {CHORD_SYMBOL_COUNT} 种和弦 / {CHORDS_DB.length} 个指型把位（含 25 个常用和弦避坑口诀），点击卡片试听扫弦或进入切换训练。
           </p>
         </div>
 
@@ -158,7 +196,7 @@ export function ChordsPage({
                 : 'text-slate-300 hover:text-white'
             }`}
           >
-            常用和弦库 ({CHORDS_DB.length})
+            和弦全库 ({CHORD_SYMBOL_COUNT})
           </button>
           <button
             type="button"
@@ -177,15 +215,47 @@ export function ChordsPage({
 
       {tab === 'library' ? (
         <>
-          {/* Filter Bar */}
+          {/* Scope + Filter Bar */}
           <div className="flex flex-wrap items-center gap-3">
+            <div
+              className="inline-flex rounded-xl border border-slate-700 bg-slate-950 p-1 text-xs font-semibold"
+              role="group"
+              aria-label="和弦库范围切换"
+            >
+              <button
+                type="button"
+                aria-pressed={libraryScope === 'common'}
+                onClick={() => setLibraryScope('common')}
+                className={`rounded-lg px-3 py-1.5 transition ${
+                  libraryScope === 'common'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                常用 {COMMON_CHORD_SYMBOLS.length} 和弦
+              </button>
+              <button
+                type="button"
+                aria-pressed={libraryScope === 'all'}
+                onClick={() => setLibraryScope('all')}
+                className={`rounded-lg px-3 py-1.5 transition ${
+                  libraryScope === 'all'
+                    ? 'bg-sky-400 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                全部 {CHORD_SYMBOL_COUNT} 和弦
+              </button>
+            </div>
+
             <div className="relative min-w-[200px] flex-1">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
                 type="search"
+                aria-label="搜索和弦"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="筛选和弦（如 C, Am, G7, Dm）..."
+                placeholder="搜索任意和弦（支持等音，如 C, F#m, Gbm, Bbmaj7）..."
                 className="w-full rounded-xl border border-slate-700 bg-slate-900 py-2 pl-9 pr-3 text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
               />
             </div>
@@ -215,30 +285,105 @@ export function ChordsPage({
             </div>
           </div>
 
-          {/* Chord Grid */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-            {filteredChords.map((voicing) => {
+          {/* Chord Grid (Grouped by unique symbol with multi-voicing switcher + tips) */}
+          <div
+            data-testid="chords-grid"
+            className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4"
+          >
+            {visibleChordGroups.map(({ symbol, voicings }) => {
+              const curIdx = (voicingIndexBySymbol[symbol] ?? 0) % voicings.length;
+              const voicing = voicings[curIdx]!;
               const isPlaying = activePreviewId === voicing.id;
+              const tip = getChordTip(symbol, voicing);
+
               return (
-                <button
-                  key={voicing.id}
-                  type="button"
-                  onClick={() => previewChord(voicing)}
-                  className={`group flex flex-col items-center rounded-2xl border p-3 transition ${
+                <div
+                  key={symbol}
+                  data-testid={`chord-card-${symbol}`}
+                  className={`flex flex-col justify-between rounded-2xl border p-3.5 transition ${
                     isPlaying
                       ? 'border-amber-400 bg-amber-500/15 shadow-lg shadow-amber-500/10'
                       : 'border-slate-800 bg-slate-900/80 hover:border-amber-500/40 hover:bg-slate-900'
                   }`}
                 >
-                  <ChordDiagramSvg voicing={voicing} size="md" showName />
-                  <span className="mt-2 inline-flex items-center gap-1 text-[11px] text-slate-400 group-hover:text-amber-300">
-                    <Volume2 className="h-3 w-3" />
-                    点击试听
-                  </span>
-                </button>
+                  <div className="flex flex-col items-center">
+                    <button
+                      type="button"
+                      onClick={() => previewChord(voicing)}
+                      className="group flex flex-col items-center focus:outline-none"
+                    >
+                      <ChordDiagramSvg voicing={voicing} size="md" showName />
+                      <span className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-slate-400 group-hover:text-amber-300">
+                        <Volume2 className="h-3 w-3" />
+                        点击试听
+                      </span>
+                    </button>
+
+                    {voicings.length > 1 && (
+                      <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-950/80 px-2 py-0.5 text-[11px] text-slate-300">
+                        <button
+                          type="button"
+                          aria-label={`${symbol} 上一个指型`}
+                          onClick={() =>
+                            setVoicingIndexBySymbol((prev) => ({
+                              ...prev,
+                              [symbol]: (curIdx - 1 + voicings.length) % voicings.length,
+                            }))
+                          }
+                          className="rounded p-0.5 hover:bg-slate-800 hover:text-amber-300"
+                        >
+                          <ChevronLeft className="h-3.5 w-3.5" />
+                        </button>
+                        <span className="font-mono font-semibold">
+                          把位 {curIdx + 1}/{voicings.length}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`${symbol} 下一个指型`}
+                          onClick={() =>
+                            setVoicingIndexBySymbol((prev) => ({
+                              ...prev,
+                              [symbol]: (curIdx + 1) % voicings.length,
+                            }))
+                          }
+                          className="rounded p-0.5 hover:bg-slate-800 hover:text-amber-300"
+                        >
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Plain-Chinese Fingering & Mute-Pitfall Tip */}
+                  <div className="mt-3 space-y-1 rounded-xl border border-slate-800/90 bg-slate-950/65 p-2.5 text-[11px] leading-relaxed">
+                    <p className="text-slate-300">
+                      <span className="font-semibold text-sky-300">按法：</span>
+                      {tip.howTo}
+                    </p>
+                    <p className="text-amber-200/90">
+                      <span className="inline-flex items-center gap-0.5 font-semibold text-amber-400">
+                        <Lightbulb className="h-3 w-3" />
+                        避坑：
+                      </span>
+                      {tip.pitfall}
+                    </p>
+                  </div>
+                </div>
               );
             })}
           </div>
+
+          {filteredChordGroups.length > visibleChordGroups.length && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                onClick={() => setVisibleLimit((n) => n + PAGE_SIZE)}
+                className="rounded-xl border border-slate-700 bg-slate-900 px-5 py-2 text-xs font-bold text-amber-300 hover:border-amber-500/60 hover:bg-slate-800"
+              >
+                加载更多（剩余 {filteredChordGroups.length - visibleChordGroups.length} 个和弦）
+              </button>
+            </div>
+          )}
         </>
       ) : (
         /* Chord Switch Trainer */

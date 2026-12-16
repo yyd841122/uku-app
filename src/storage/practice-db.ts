@@ -442,6 +442,28 @@ export async function saveSongTranspose(
   return clamped;
 }
 
+function clampTunerA4Hz(hz: number): number {
+  if (!Number.isFinite(hz)) return 440;
+  return Math.max(430, Math.min(450, Math.round(hz * 10) / 10));
+}
+
+export async function getSavedTunerA4Hz(): Promise<number> {
+  const db = await getDb();
+  const raw = db ? await db.get('settings', 'tunerA4Hz') : memSettings.get('tunerA4Hz');
+  return typeof raw === 'number' && Number.isFinite(raw) ? clampTunerA4Hz(raw) : 440;
+}
+
+export async function saveTunerA4Hz(a4Hz: number): Promise<number> {
+  const clamped = clampTunerA4Hz(a4Hz);
+  const db = await getDb();
+  if (!db) {
+    memSettings.set('tunerA4Hz', clamped);
+    return clamped;
+  }
+  await db.put('settings', clamped, 'tunerA4Hz');
+  return clamped;
+}
+
 /**
  * Export customSongs, sessions, and user settings as a UkuBackupV1 payload.
  * Intentionally excludes large binary WAV `audioBlobs` so the backup stays lightweight JSON.

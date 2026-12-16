@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AudioWaveform,
   FileText,
@@ -12,7 +12,9 @@ import {
   Trophy,
 } from 'lucide-react';
 import { AudioUploadPanel } from '../components/AudioUploadPanel';
+import { ScoreHealthBadge } from '../components/ScoreHealthBadge';
 import type { SongSearchResult, UkuSong } from '../contracts';
+import { evaluateScoreHealth } from '../engine/score/score-health';
 import { parseChordProToUkuSong } from '../parsers/chordpro-parser';
 import { searchSongs } from '../parsers/song-search';
 import type { SongMasterySummary } from '../storage/practice-db';
@@ -144,6 +146,20 @@ export function SongsPage({
     }
     return itemStyle === 'strum';
   });
+
+  const previewHealth = useMemo(() => {
+    if (!showImporter || !chordProText.trim()) return null;
+    try {
+      const parsed = parseChordProToUkuSong(chordProText, {
+        title: customTitle.trim() || undefined,
+        artist: customArtist.trim() || undefined,
+        bpm: customBpm,
+      });
+      return evaluateScoreHealth(parsed);
+    } catch {
+      return null;
+    }
+  }, [showImporter, chordProText, customTitle, customArtist, customBpm]);
 
   return (
     <div className="space-y-6">
@@ -312,6 +328,12 @@ export function SongsPage({
             </code>
             ，留空则自动按拍切分。
           </p>
+
+          {previewHealth && (
+            <div className="mt-3" data-testid="chordpro-health-preview">
+              <ScoreHealthBadge report={previewHealth} />
+            </div>
+          )}
 
           {importError && (
             <p className="mt-2 text-xs font-medium text-rose-400">{importError}</p>

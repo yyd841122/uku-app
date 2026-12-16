@@ -5,8 +5,24 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import type { DisplayStyle, EventJudgement, LoopRange, UkuSong } from '../../contracts';
-import { PLAYHEAD_RATIO, renderHighwayFrame, xToSongTimeSec } from './highway-renderer';
+import type {
+  ChordEvent,
+  DisplayStyle,
+  EventJudgement,
+  LoopRange,
+  TabEvent,
+  UkuSong,
+} from '../../contracts';
+import {
+  pickChordEventAtTime,
+  pickTabNoteAtTimeAndRow,
+} from '../score/score-editor';
+import {
+  PLAYHEAD_RATIO,
+  renderHighwayFrame,
+  timeToX,
+  xToSongTimeSec,
+} from './highway-renderer';
 import {
   computeTabScoreGeometry,
   createTabEngraving,
@@ -36,6 +52,13 @@ export interface PlayAlongCanvasProps {
   readonly showTabChords?: boolean;
   readonly showNumberedNotation?: boolean;
   readonly onSeek?: (timeSec: number) => void;
+  readonly editMode?: boolean;
+  readonly selectedEventId?: string | null;
+  readonly onSelectTabNote?: (hit: {
+    readonly event: TabEvent;
+    readonly noteIndex: number;
+  }) => void;
+  readonly onSelectChordEvent?: (event: ChordEvent) => void;
   readonly className?: string;
 }
 
@@ -58,6 +81,10 @@ export function PlayAlongCanvas({
   showTabChords = true,
   showNumberedNotation = false,
   onSeek,
+  editMode = false,
+  selectedEventId = null,
+  onSelectTabNote,
+  onSelectChordEvent,
   className,
 }: PlayAlongCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -108,6 +135,10 @@ export function PlayAlongCanvas({
     showNumberedNotation,
     tabEngraving,
     jianpuEntries,
+    tabGeometry,
+    resolvedTabEvents,
+    editMode,
+    selectedEventId,
     size,
   });
   propsRef.current = {
@@ -123,6 +154,10 @@ export function PlayAlongCanvas({
     showNumberedNotation,
     tabEngraving,
     jianpuEntries,
+    tabGeometry,
+    resolvedTabEvents,
+    editMode,
+    selectedEventId,
     size,
   };
 
@@ -172,6 +207,10 @@ export function PlayAlongCanvas({
       showNumberedNotation: showJianpu,
       tabEngraving: engraving,
       jianpuEntries: jianpu,
+      tabGeometry: geom,
+      resolvedTabEvents: tabEvs,
+      editMode: isEditMode,
+      selectedEventId: selId,
       size: sz,
     } = propsRef.current;
 
@@ -212,6 +251,44 @@ export function PlayAlongCanvas({
         judgements: j,
       });
     }
+
+    // H4: Overlay amber selection ring/box in editMode without touching tab-renderer.ts
+    if (isEditMode && selId && s) {
+      ctx.save();
+      ctx.strokeStyle = '#f59e0b';
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.18)';
+      ctx.lineWidth = 2.5;
+      if (style === 'tab' && engraving) {
+        const selectedTab = tabEvs.find((ev) => ev.id === selId);
+        if (selectedTab) {
+          const playheadX = sz.width * PLAYHEAD_RATIO;
+          const fit = fitTabScoreViewport(geom.virtualHeight, sz.height);
+          const currentVX = engraving.positionAt(currentTimeSec);
+          const targetVX = engraving.positionAt(selectedTab.timeSec);
+          const x = playheadX + (targetVX - currentVX) * fit.scale;
+          const topY = fit.offsetY + geom.rows[0] * fit.scale - 14;
+          const botY = fit.offsetY + geom.rows[3] * fit.scale + 14;
+          if (x >= -24 && x <= sz.width + 24) {
+            ctx.beginPath();
+            ctx.rect(x - 16, topY, 32, Math.max(28, botY - topY));
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+      } else {
+        const selectedChord = s.chords.find((c) => c.id === selId);
+        if (selectedChord) {
+          const x = timeToX(selectedChord.timeSec, currentTimeSec, sz.width);
+          if (x >= -48 && x <= sz.width + 48) {
+            ctx.beginPath();
+            ctx.rect(x - 36, 18, 72, Math.max(40, sz.height - 36));
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+      }
+      ctx.restore();
+    }
   };
 
   // 60fps rAF loop strictly while playing
@@ -245,6 +322,8 @@ export function PlayAlongCanvas({
     showNumberedNotation,
     tabEngraving,
     jianpuEntries,
+    editMode,
+    selectedEventId,
     size,
     getCurrentTimeSec,
   ]);
@@ -282,7 +361,57 @@ export function PlayAlongCanvas({
   };
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (!onSeek || !song) return;
+    if (!song || !canvasRef.current) return;
+
+    if (editMode) {
+      const rect = canvasRef.current.getBoundingClientRect();
+      const localX = e.clientX - rect.left;
+      const localY = e.clientY - rect.top;
+      const rectWidth = rect.width || size.width;
+      const rectHeight = rect.height || size.height;
+
+      if (displayStyle === 'tab' && tabEngraving && onSelectTabNote) {
+        const playheadX = rectWidth * PLAYHEAD_RATIO;
+        const fit = fitTabScoreViewport(tabGeometry.virtualHeight, rectHeight);
+        const currentVirtualX = tabEngraving.positionAt(getCurrentTimeSec());
+        const targetVirtualX = currentVirtualX + (localX - playheadX) / fit.scale;
+        const targetSec = Math.max(
+          0,
+          Math.min(song.meta.durationSec, tabEngraving.timeAt(targetVirtualX))
+        );
+        const virtualY = (localY - fit.offsetY) / fit.scale;
+        let closestRow: 0 | 1 | 2 | 3 = 0;
+        let minRowDist = Infinity;
+        for (let r = 0; r < 4; r++) {
+          const dist = Math.abs(tabGeometry.rows[r] - virtualY);
+          if (dist < minRowDist) {
+            minRowDist = dist;
+            closestRow = r as 0 | 1 | 2 | 3;
+          }
+        }
+        const hit = pickTabNoteAtTimeAndRow(resolvedTabEvents, targetSec, closestRow, 0.65);
+        if (hit) {
+          onSelectTabNote(hit);
+        }
+        return;
+      }
+
+      if (onSelectChordEvent) {
+        const targetSec = xToSongTimeSec(
+          localX,
+          getCurrentTimeSec(),
+          rectWidth,
+          song.meta.durationSec
+        );
+        const chordHit = pickChordEventAtTime(song.chords, targetSec, 1.0);
+        if (chordHit) {
+          onSelectChordEvent(chordHit);
+        }
+      }
+      return;
+    }
+
+    if (!onSeek) return;
     draggingRef.current = true;
     seekAtClientX(e.clientX);
   };
@@ -303,6 +432,7 @@ export function PlayAlongCanvas({
       data-display-style={displayStyle}
       data-tab-theme={displayStyle === 'tab' ? tabTheme : undefined}
       data-tab-zoom={displayStyle === 'tab' ? String(tabZoom) : undefined}
+      data-edit-mode={editMode ? 'true' : 'false'}
       className={
         className ??
         'relative h-64 w-full overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 shadow-inner'

@@ -1,4 +1,5 @@
 import type { DifficultyLevel, TuningMode, UkuleleVoicing } from '../contracts';
+import rawChordsDbJson from './chords-db-ukulele.json';
 
 /**
  * Standard open-string MIDI pitches in G-C-E-A order.
@@ -9,10 +10,42 @@ export const UKULELE_OPEN_MIDI: Record<TuningMode, readonly [number, number, num
 };
 
 /**
- * 39+ ukulele chord voicings (35 distinct chord symbols + alternate voicings for DP optimization).
+ * 25 most common ukulele chords (prioritized in ChordsPage and paired with curated pitfall tips).
+ */
+export const COMMON_CHORD_SYMBOLS: readonly string[] = [
+  'C',
+  'C7',
+  'Cm',
+  'Cmaj7',
+  'D',
+  'Dm',
+  'D7',
+  'Em',
+  'E',
+  'E7',
+  'Em7',
+  'F',
+  'F7',
+  'Fmaj7',
+  'G',
+  'G7',
+  'Gm',
+  'Gmaj7',
+  'A',
+  'A7',
+  'Am',
+  'Am7',
+  'B7',
+  'Bm',
+  'Bb',
+];
+
+/**
+ * 39 hand-crafted core ukulele chord voicings kept at the head of CHORDS_DB
+ * so all legacy voicing IDs (C-open, G-open, F-open, C-pos3, etc.) remain 100% stable.
  * String order: [G, C, E, A].
  */
-export const CHORDS_DB: UkuleleVoicing[] = [
+export const CORE_CHORDS_DB: UkuleleVoicing[] = [
   // --- Major ---
   {
     id: 'C-open',
@@ -521,41 +554,274 @@ export const CHORDS_DB: UkuleleVoicing[] = [
   },
 ];
 
+const ENHARMONIC_ROOT_SWAP: Readonly<Record<string, string>> = {
+  'C#': 'Db',
+  Db: 'C#',
+  'D#': 'Eb',
+  Eb: 'D#',
+  'F#': 'Gb',
+  Gb: 'F#',
+  'G#': 'Ab',
+  Ab: 'G#',
+  'A#': 'Bb',
+  Bb: 'A#',
+};
+
+interface RawChordsDbPosition {
+  readonly frets: readonly number[];
+  readonly fingers: readonly number[];
+  readonly baseFret: number;
+  readonly barres?: readonly number[];
+  readonly midi?: readonly number[];
+}
+
+interface RawChordsDbEntry {
+  readonly key: string;
+  readonly suffix: string;
+  readonly positions: readonly RawChordsDbPosition[];
+}
+
+interface RawChordsDbFile {
+  readonly chords: Readonly<Record<string, readonly RawChordsDbEntry[]>>;
+}
+
+function mapRawSuffix(suffix: string): string {
+  if (suffix === 'major') return '';
+  if (suffix === 'minor') return 'm';
+  return suffix;
+}
+
+function formatRawChordSymbol(key: string, suffix: string): string {
+  const mapped = mapRawSuffix(suffix);
+  // Disambiguate suffixes starting with 'b' (e.g. A + b13b9 -> A(b13b9)) so they never collide with Ab + 13b9
+  if (mapped.startsWith('b') && key.length === 1) {
+    return `${key}(${mapped})`;
+  }
+  return `${key}${mapped}`;
+}
+
+function formatChordDisplayName(key: string, suffix: string): string {
+  if (suffix === 'major') return `${key} Major`;
+  if (suffix === 'minor') return `${key} Minor`;
+  return `${key} ${suffix}`;
+}
+
+function inferDifficulty(
+  absFrets: readonly [number, number, number, number],
+  baseFret: number,
+  barres: readonly number[]
+): DifficultyLevel {
+  const maxFret = Math.max(0, ...absFrets);
+  if (baseFret <= 1 && barres.length === 0 && maxFret <= 3) {
+    return 'beginner';
+  }
+  if (baseFret <= 4 && maxFret <= 6) {
+    return 'intermediate';
+  }
+  return 'advanced';
+}
+
+function buildExpandedChordsDb(): UkuleleVoicing[] {
+  const result: UkuleleVoicing[] = [...CORE_CHORDS_DB];
+  const seen = new Set<string>();
+  for (const v of CORE_CHORDS_DB) {
+    seen.add(`${v.symbol}::${v.frets.join(',')}`);
+  }
+
+  const raw = rawChordsDbJson as unknown as RawChordsDbFile;
+  const chordGroups = raw?.chords ?? {};
+
+  for (const entries of Object.values(chordGroups)) {
+    for (const entry of entries) {
+      const symbol = formatRawChordSymbol(entry.key, entry.suffix);
+      const baseName = formatChordDisplayName(entry.key, entry.suffix);
+
+      entry.positions.forEach((pos, idx) => {
+        if (!Array.isArray(pos.frets) || pos.frets.length < 4) return;
+        const baseFret = Math.max(1, pos.baseFret || 1);
+        const offset = baseFret > 1 ? baseFret - 1 : 0;
+
+        // Convert chords-db relative frets (when baseFret > 1) to UKU-APP absolute frets
+        const absFrets: [number, number, number, number] = [
+          pos.frets[0]! > 0 ? pos.frets[0]! + offset : pos.frets[0]!,
+          pos.frets[1]! > 0 ? pos.frets[1]! + offset : pos.frets[1]!,
+          pos.frets[2]! > 0 ? pos.frets[2]! + offset : pos.frets[2]!,
+          pos.frets[3]! > 0 ? pos.frets[3]! + offset : pos.frets[3]!,
+        ];
+
+        const dedupKey = `${symbol}::${absFrets.join(',')}`;
+        if (seen.has(dedupKey)) return;
+        seen.add(dedupKey);
+
+        const fingers: [number, number, number, number] = [
+          pos.fingers?.[0] ?? 0,
+          pos.fingers?.[1] ?? 0,
+          pos.fingers?.[2] ?? 0,
+          pos.fingers?.[3] ?? 0,
+        ];
+
+        const absBarres = (pos.barres ?? [])
+          .filter((b) => typeof b === 'number' && b > 0)
+          .map((b) => b + offset);
+
+        const midiSource =
+          Array.isArray(pos.midi) && pos.midi.length > 0
+            ? pos.midi
+            : absFrets
+                .map((f, sIdx) => (f >= 0 ? UKULELE_OPEN_MIDI['high-g'][sIdx]! + f : -1))
+                .filter((m) => m >= 0);
+
+        const pitchClasses = Array.from(
+          new Set(midiSource.map((m) => ((m % 12) + 12) % 12))
+        );
+
+        const idSafeSym = symbol.replace(/[^A-Za-z0-9#b]+/g, '_');
+        result.push({
+          id: `cdb-${idSafeSym}-p${idx + 1}`,
+          symbol,
+          name: idx === 0 ? baseName : `${baseName} (Pos ${baseFret})`,
+          frets: absFrets,
+          fingers,
+          baseFret,
+          ...(absBarres.length > 0 ? { barres: absBarres } : {}),
+          pitchClasses,
+          difficulty: inferDifficulty(absFrets, baseFret, absBarres),
+          tuning: 'high-g',
+        });
+      });
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Full ukulele chord library: 39 hand-crafted core voicings + 552 MIT chords-db chords (2,100+ voicings).
+ * All frets & barres are stored in absolute fret numbers.
+ */
+export const CHORDS_DB: UkuleleVoicing[] = buildExpandedChordsDb();
+
+const CHORDS_BY_ID = new Map<string, UkuleleVoicing>();
+const CHORDS_BY_SYMBOL = new Map<string, UkuleleVoicing[]>();
+const UNIQUE_CHORD_SYMBOLS: string[] = [];
+
+for (const voicing of CHORDS_DB) {
+  CHORDS_BY_ID.set(voicing.id, voicing);
+  let list = CHORDS_BY_SYMBOL.get(voicing.symbol);
+  if (!list) {
+    list = [];
+    CHORDS_BY_SYMBOL.set(voicing.symbol, list);
+    UNIQUE_CHORD_SYMBOLS.push(voicing.symbol);
+  }
+  list.push(voicing);
+}
+
+export const CHORD_SYMBOL_COUNT: number = UNIQUE_CHORD_SYMBOLS.length;
+
+export function getUniqueChordSymbols(): readonly string[] {
+  return UNIQUE_CHORD_SYMBOLS;
+}
+
+/**
+ * Return the bidirectional enharmonic counterpart of a chord symbol (e.g. F#m <-> Gbm, C#7 <-> Db7),
+ * or null if the root has no sharp/flat enharmonic equivalent.
+ */
+export function getEnharmonicSymbol(symbol: string): string | null {
+  const trimmed = symbol.trim();
+  const base = trimmed.includes('/') ? trimmed.split('/')[0] ?? trimmed : trimmed;
+  const match = /^([A-G][#b]?)(.*)$/.exec(base);
+  if (!match) return null;
+  const swappedRoot = ENHARMONIC_ROOT_SWAP[match[1]!];
+  if (!swappedRoot) return null;
+  return `${swappedRoot}${match[2] ?? ''}`;
+}
+
 const ENHARMONIC_ALIASES: Readonly<Record<string, string>> = {
   'A#': 'Bb',
   'D#': 'Eb',
   'G#': 'Ab',
-  'Gb': 'F#',
-  'Db': 'C#',
-  'Gbm': 'F#m',
-  'Dbm': 'C#m',
+  Gb: 'F#',
+  Db: 'C#',
+  Gbm: 'F#m',
+  Dbm: 'C#m',
   'A#m': 'Bbm',
 };
 
-export function normalizeChordSymbol(symbol: string): string {
+function stripSlashAndNormalizeSuffix(symbol: string): string {
   const trimmed = symbol.trim();
-  if (!trimmed) return 'C';
-  // Strip slash bass note (e.g. "C/G" -> "C") if direct match not found
+  if (!trimmed) return '';
   const base = trimmed.includes('/') ? trimmed.split('/')[0] ?? trimmed : trimmed;
-  return ENHARMONIC_ALIASES[base] ?? base;
+  const match = /^([A-G][#b]?)(.*)$/.exec(base);
+  if (!match) return base;
+  const root = match[1]!;
+  let suffix = match[2] ?? '';
+  if (suffix === 'major' || suffix === 'maj') suffix = '';
+  else if (suffix === 'minor' || suffix === 'min') suffix = 'm';
+  return `${root}${suffix}`;
+}
+
+export function normalizeChordSymbol(symbol: string): string {
+  const base = stripSlashAndNormalizeSuffix(symbol);
+  if (!base) return 'C';
+  if (CHORDS_BY_SYMBOL.has(base)) return base;
+  const alias = ENHARMONIC_ALIASES[base];
+  if (alias && CHORDS_BY_SYMBOL.has(alias)) return alias;
+  const enh = getEnharmonicSymbol(base);
+  if (enh && CHORDS_BY_SYMBOL.has(enh)) return enh;
+  return alias ?? base;
 }
 
 export function getChordVoicing(symbol: string): UkuleleVoicing | undefined {
-  const exact = CHORDS_DB.find((v) => v.symbol === symbol.trim());
-  if (exact) return exact;
-  const normalized = normalizeChordSymbol(symbol);
-  return CHORDS_DB.find((v) => v.symbol === normalized);
+  const trimmed = symbol.trim();
+  if (!trimmed) return undefined;
+  const direct = CHORDS_BY_SYMBOL.get(trimmed);
+  if (direct && direct.length > 0) return direct[0];
+
+  const base = stripSlashAndNormalizeSuffix(trimmed);
+  const byBase = CHORDS_BY_SYMBOL.get(base);
+  if (byBase && byBase.length > 0) return byBase[0];
+
+  const enh = getEnharmonicSymbol(base);
+  if (enh) {
+    const byEnh = CHORDS_BY_SYMBOL.get(enh);
+    if (byEnh && byEnh.length > 0) return byEnh[0];
+  }
+
+  const normalized = normalizeChordSymbol(trimmed);
+  return CHORDS_BY_SYMBOL.get(normalized)?.[0];
 }
 
 export function getChordVoicingById(id: string): UkuleleVoicing | undefined {
-  return CHORDS_DB.find((v) => v.id === id);
+  return CHORDS_BY_ID.get(id);
 }
 
 export function getAllVoicingsForSymbol(symbol: string): UkuleleVoicing[] {
-  const exact = CHORDS_DB.filter((v) => v.symbol === symbol.trim());
-  if (exact.length > 0) return exact;
-  const normalized = normalizeChordSymbol(symbol);
-  return CHORDS_DB.filter((v) => v.symbol === normalized);
+  const trimmed = symbol.trim();
+  if (!trimmed) return [];
+  const base = stripSlashAndNormalizeSuffix(trimmed);
+  const primaryList = CHORDS_BY_SYMBOL.get(trimmed) ?? CHORDS_BY_SYMBOL.get(base) ?? [];
+  const enh = getEnharmonicSymbol(base);
+  const enhList = enh ? CHORDS_BY_SYMBOL.get(enh) ?? [] : [];
+
+  if (primaryList.length === 0 && enhList.length === 0) {
+    const normalized = normalizeChordSymbol(trimmed);
+    return [...(CHORDS_BY_SYMBOL.get(normalized) ?? [])];
+  }
+
+  if (enhList.length === 0) {
+    return [...primaryList];
+  }
+
+  const merged: UkuleleVoicing[] = [];
+  const seenFrets = new Set<string>();
+  for (const v of [...primaryList, ...enhList]) {
+    const key = v.frets.join(',');
+    if (!seenFrets.has(key)) {
+      seenFrets.add(key);
+      merged.push(v);
+    }
+  }
+  return merged;
 }
 
 export function voicingToMidiNotes(

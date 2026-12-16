@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, Gauge, Grid, Library, PlayCircle } from 'lucide-react';
 import type { PracticeSessionRecord, UkuSong } from './contracts';
 import { STARTER_SONGS } from './data/starter-songs';
@@ -35,6 +35,7 @@ export default function App() {
   const [sessions, setSessions] = useState<PracticeSessionRecord[]>([]);
   const [masteryMap, setMasteryMap] = useState<Record<string, SongMasterySummary>>({});
   const [switchChordPair, setSwitchChordPair] = useState<readonly string[] | null>(null);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const refreshPersistence = useCallback(async () => {
     const [savedSongs, savedSessions, mastery] = await Promise.all([
@@ -72,6 +73,20 @@ export default function App() {
     await saveCustomSong(song);
     await refreshPersistence();
   };
+
+  const handleUpdateSong = useCallback(
+    (updatedSong: UkuSong) => {
+      // Optimistically update selectedSong synchronously so rapid edits never compute from stale state
+      setSelectedSong(updatedSong);
+      const next = saveQueueRef.current.then(async () => {
+        await saveCustomSong(updatedSong);
+        await refreshPersistence();
+      });
+      saveQueueRef.current = next.catch(() => {});
+      return next;
+    },
+    [refreshPersistence]
+  );
 
   const handleDeleteCustomSong = async (songId: string) => {
     await deleteCustomSong(songId);
@@ -149,6 +164,7 @@ export default function App() {
             song={selectedSong}
             onGoToSongs={() => setActiveTab('songs')}
             onSessionSaved={refreshPersistence}
+            onSongUpdated={handleUpdateSong}
             onPracticeChordSwitch={handlePracticeChordSwitch}
           />
         )}

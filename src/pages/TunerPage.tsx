@@ -1,25 +1,84 @@
-import { useCallback, useRef, useState } from 'react';
-import { Mic, MicOff, Volume2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, Mic, MicOff, RotateCcw, Volume2 } from 'lucide-react';
 import type { TuningMode } from '../contracts';
-import { UKULELE_STRINGS, useMicEngine } from '../engine/mic';
+import { clampA4Hz, getUkuleleStrings, useMicEngine } from '../engine/mic';
+import { getSavedTunerA4Hz, saveTunerA4Hz } from '../storage/practice-db';
+
+const STABLE_IN_TUNE_FRAMES = 3;
 
 export function TunerPage() {
   const [tuning, setTuning] = useState<TuningMode>('high-g');
+  const [a4Hz, setA4Hz] = useState<number>(440);
   const [playingStringIdx, setPlayingStringIdx] = useState<number | null>(null);
+  const [tunedStrings, setTunedStrings] = useState<Readonly<Record<number, boolean>>>({});
+  const inTuneStreakRef = useRef<Record<number, number>>({});
   const audioCtxRef = useRef<AudioContext | null>(null);
 
-  const mic = useMicEngine({ initialConfig: { tuning } });
+  const mic = useMicEngine({ initialConfig: { tuning, a4Hz } });
+
+  const resetTunedProgress = useCallback(() => {
+    inTuneStreakRef.current = {};
+    setTunedStrings({});
+  }, []);
+
+  // Load saved A4 reference pitch on mount
+  useEffect(() => {
+    let cancelled = false;
+    void getSavedTunerA4Hz().then((saved) => {
+      if (!cancelled) {
+        const clamped = clampA4Hz(saved);
+        setA4Hz(clamped);
+        void mic.updateConfig({ a4Hz: clamped });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Count consecutive in-tune frames for the same string.
+  useEffect(() => {
+    const reading = mic.latestTuner;
+    if (
+      mic.status !== 'active' ||
+      !reading ||
+      reading.frequencyHz <= 0 ||
+      reading.targetStringIndex === null ||
+      !reading.inTune
+    ) {
+      inTuneStreakRef.current = {};
+      return;
+    }
+    const idx = reading.targetStringIndex;
+    const nextStreak = (inTuneStreakRef.current[idx] ?? 0) + 1;
+    inTuneStreakRef.current = { [idx]: nextStreak };
+    if (nextStreak === STABLE_IN_TUNE_FRAMES) {
+      setTunedStrings((prev) => (prev[idx] ? prev : { ...prev, [idx]: true }));
+    }
+  }, [mic.status, mic.latestTuner]);
 
   const handleToggleTuning = async (next: TuningMode) => {
     setTuning(next);
+    resetTunedProgress();
     await mic.updateConfig({ tuning: next });
+  };
+
+  const handleChangeA4 = async (nextHz: number) => {
+    const clamped = clampA4Hz(nextHz);
+    setA4Hz(clamped);
+    resetTunedProgress();
+    await Promise.all([
+      saveTunerA4Hz(clamped),
+      mic.updateConfig({ a4Hz: clamped }),
+    ]);
   };
 
   const handleToggleMic = async () => {
     if (mic.status === 'active') {
       mic.stop();
     } else {
-      await mic.start({ tuning });
+      await mic.start({ tuning, a4Hz });
     }
   };
 
@@ -75,44 +134,114 @@ export function TunerPage() {
   const cents = hasSignal ? reading.centsOffset : 0;
   // Map -50..+50 cents to -65..+65 deg needle angle
   const needleAngle = Math.max(-65, Math.min(65, (cents / 50) * 65));
-  const strings = UKULELE_STRINGS[tuning];
+  const strings = useMemo(() => getUkuleleStrings(tuning, a4Hz), [tuning, a4Hz]);
+  const allFourTuned =
+    Boolean(tunedStrings[0]) &&
+    Boolean(tunedStrings[1]) &&
+    Boolean(tunedStrings[2]) &&
+    Boolean(tunedStrings[3]);
 
   return (
     <div className="mx-auto max-w-2xl space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/90 p-5">
-        <div>
-          <h1 className="text-2xl font-extrabold text-slate-50">尤克里里调音器</h1>
-          <p className="mt-1 text-xs text-slate-400">
-            高精度 MPM 音高检测（±5 cents 准音指示），点击下方琴弦按钮可试听标准参考音。
-          </p>
+      <div className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/90 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-extrabold text-slate-50">尤克里里调音器</h1>
+            <p className="mt-1 text-xs text-slate-400">
+              5 帧中位数防抖 MPM 音高检测（±5 cents 准音指示），点击下方琴弦按钮可试听标准参考音。
+            </p>
+          </div>
+
+          {/* High-G / Low-G Toggle */}
+          <div className="inline-flex rounded-xl border border-slate-700 bg-slate-950 p-1 text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => void handleToggleTuning('high-g')}
+              className={`rounded-lg px-3 py-1.5 transition ${
+                tuning === 'high-g'
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              High-G (标准)
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleToggleTuning('low-g')}
+              className={`rounded-lg px-3 py-1.5 transition ${
+                tuning === 'low-g'
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Low-G
+            </button>
+          </div>
         </div>
 
-        {/* High-G / Low-G Toggle */}
-        <div className="inline-flex rounded-xl border border-slate-700 bg-slate-950 p-1 text-xs font-semibold">
+        {/* H5 A4 Reference Pitch Calibration (430-450Hz) & Reset */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 pt-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-slate-400">A4 基准频率：</span>
+            <div className="inline-flex items-center rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+              <button
+                type="button"
+                aria-label="降低 A4 基准频率"
+                disabled={a4Hz <= 430}
+                onClick={() => void handleChangeA4(a4Hz - 1)}
+                className="rounded-md px-2.5 py-1 font-mono font-bold text-slate-200 hover:bg-slate-800 disabled:opacity-35"
+              >
+                -
+              </button>
+              <span
+                data-testid="tuner-a4-value"
+                className="min-w-[4.5rem] px-2 text-center font-mono font-bold text-amber-300"
+              >
+                {a4Hz} Hz
+              </span>
+              <button
+                type="button"
+                aria-label="升高 A4 基准频率"
+                disabled={a4Hz >= 450}
+                onClick={() => void handleChangeA4(a4Hz + 1)}
+                className="rounded-md px-2.5 py-1 font-mono font-bold text-slate-200 hover:bg-slate-800 disabled:opacity-35"
+              >
+                +
+              </button>
+            </div>
+            {a4Hz !== 440 && (
+              <button
+                type="button"
+                onClick={() => void handleChangeA4(440)}
+                className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 font-semibold text-slate-200 hover:bg-slate-700"
+              >
+                重置 440Hz
+              </button>
+            )}
+          </div>
+
           <button
             type="button"
-            onClick={() => void handleToggleTuning('high-g')}
-            className={`rounded-lg px-3 py-1.5 transition ${
-              tuning === 'high-g'
-                ? 'bg-amber-500 text-slate-950'
-                : 'text-slate-300 hover:text-white'
-            }`}
+            onClick={resetTunedProgress}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 font-semibold text-slate-300 hover:border-amber-500/50 hover:text-amber-200"
           >
-            High-G (标准)
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleToggleTuning('low-g')}
-            className={`rounded-lg px-3 py-1.5 transition ${
-              tuning === 'low-g'
-                ? 'bg-amber-500 text-slate-950'
-                : 'text-slate-300 hover:text-white'
-            }`}
-          >
-            Low-G
+            <RotateCcw className="h-3.5 w-3.5" />
+            重新调音
           </button>
         </div>
       </div>
+
+      {/* All 4 Strings Tuned Celebration Banner */}
+      {allFourTuned && (
+        <div
+          data-testid="tuner-all-tuned-banner"
+          role="status"
+          className="flex items-center justify-center gap-2 rounded-2xl border border-emerald-400/50 bg-emerald-500/15 px-4 py-3 text-sm font-bold text-emerald-200 shadow-lg shadow-emerald-500/10"
+        >
+          <CheckCircle2 className="h-5 w-5 text-emerald-400" />
+          <span>🎉 四根弦已全部调准，可以开始弹唱啦！</span>
+        </div>
+      )}
 
       {/* Gauge Card */}
       <div className="flex flex-col items-center rounded-2xl border border-slate-800 bg-slate-900/90 p-6">
@@ -237,23 +366,31 @@ export function TunerPage() {
           {strings.map((spec) => {
             const isDetected = hasSignal && reading.targetStringIndex === spec.index;
             const isPlaying = playingStringIdx === spec.index;
+            const isTuned = Boolean(tunedStrings[spec.index]);
 
             return (
               <button
                 key={spec.name}
                 type="button"
+                data-testid={`tuner-string-${spec.index}`}
+                data-tuned={isTuned ? 'true' : 'false'}
                 onClick={() => playReferenceTone(spec.frequencyHz, spec.index)}
                 className={`flex flex-col items-center rounded-xl border p-3.5 transition ${
-                  isDetected && reading.inTune
+                  isTuned || (isDetected && reading.inTune)
                     ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
                     : isDetected || isPlaying
                       ? 'border-amber-400 bg-amber-500/20 text-amber-200'
                       : 'border-slate-700/80 bg-slate-950/70 text-slate-200 hover:border-amber-500/50'
                 }`}
               >
-                <span className="text-[11px] text-slate-400">
-                  第 {4 - spec.index} 弦
-                </span>
+                <div className="flex w-full items-center justify-between text-[11px]">
+                  <span className="text-slate-400">第 {4 - spec.index} 弦</span>
+                  {isTuned && (
+                    <span className="rounded-full bg-emerald-500/30 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
+                      ✓ 已准
+                    </span>
+                  )}
+                </div>
                 <span className="mt-1 text-xl font-extrabold">{spec.name}</span>
                 <span className="mt-1 inline-flex items-center gap-1 font-mono text-[11px] text-slate-400">
                   <Volume2 className="h-3 w-3" />

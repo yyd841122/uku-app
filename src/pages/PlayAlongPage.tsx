@@ -11,6 +11,7 @@ import {
   Minimize2,
   Music2,
   Pause,
+  Pencil,
   Play,
   Repeat,
   RotateCcw,
@@ -37,6 +38,8 @@ import { getChordVoicing, getChordVoicingById } from '../data/chords-db';
 import { getSongLyrics, getSongTabEvents } from '../data/tab-utils';
 import { getNextChordHint } from '../engine/audio/count-in';
 import { useAudioEngine } from '../engine/audio/useAudioEngine';
+import { cloneSongAsEditableCopy } from '../engine/score/score-editor';
+import { evaluateScoreHealth } from '../engine/score/score-health';
 import { PlayAlongCanvas } from '../engine/renderer/PlayAlongCanvas';
 import { TAB_ZOOM_LEVELS, type TabZoomLevel } from '../engine/renderer/tab-engraving';
 import type { TabThemeId } from '../engine/renderer/tab-theme';
@@ -62,12 +65,20 @@ import { ChordDiagramSvg } from '../components/ChordDiagramSvg';
 import { FingeringHintStrip } from '../components/FingeringHintStrip';
 import { LatencyCalibrationModal } from '../components/LatencyCalibrationModal';
 import { PracticeReportModal } from '../components/PracticeReportModal';
+import { ScoreEditDrawer, type ScoreEditSelection } from '../components/ScoreEditDrawer';
+import { ScoreHealthBadge } from '../components/ScoreHealthBadge';
 
 export interface PlayAlongPageProps {
   readonly song: UkuSong | null;
   readonly onGoToSongs: () => void;
   readonly onSessionSaved: () => Promise<void>;
+  readonly onSongUpdated?: (song: UkuSong) => Promise<void> | void;
   readonly onPracticeChordSwitch: (fromSymbol: string, toSymbol: string) => void;
+}
+
+interface ScoreSaveRequest {
+  readonly song: UkuSong;
+  readonly editAfterSave: boolean;
 }
 
 const INSTRUMENTS: readonly { id: InstrumentId; label: string }[] = [
@@ -119,6 +130,7 @@ export function PlayAlongPage({
   song,
   onGoToSongs,
   onSessionSaved,
+  onSongUpdated,
   onPracticeChordSwitch,
 }: PlayAlongPageProps) {
   const audio = useAudioEngine(song);
@@ -139,6 +151,14 @@ export function PlayAlongPage({
   const [activeReinforce, setActiveReinforce] = useState<ReinforceConfig | null>(null);
   const [showMicSettings, setShowMicSettings] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [editMode, setEditMode] = useState(false);
+  const [editSelection, setEditSelection] = useState<ScoreEditSelection | null>(null);
+  const [showReadOnlyCloneBanner, setShowReadOnlyCloneBanner] = useState(false);
+  const latestScoreSaveRef = useRef<ScoreSaveRequest | null>(null);
+  const [scoreSaveFailure, setScoreSaveFailure] = useState<{
+    request: ScoreSaveRequest;
+    saving: boolean;
+  } | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const wakeLockRef = useRef<WakeLockManager | null>(null);
   if (!wakeLockRef.current) {
@@ -227,12 +247,26 @@ export function PlayAlongPage({
       setLatestReport(null);
       setFingerstyleMode('play-along');
       setWaitStepIndex(0);
+      setEditSelection(null);
+      setShowReadOnlyCloneBanner(false);
+      if (song.meta.source === 'builtin') {
+        setEditMode(false);
+      }
       setDisplayStyle(
         song.meta.playStyle === 'fingerstyle' ? 'tab' : savedDisplayStyleRef.current
       );
       sessionStartRef.current = new Date().toISOString();
     }
-  }, [song]);
+  }, [song?.id]);
+
+  const songId = song?.id;
+  useEffect(() => {
+    // Keep the request when App selects the editable copy during its first save.
+    if (latestScoreSaveRef.current?.song.id !== songId) {
+      latestScoreSaveRef.current = null;
+      setScoreSaveFailure(null);
+    }
+  }, [songId]);
 
   const handleChangeDisplayStyle = useCallback((nextStyle: DisplayStyle) => {
     setDisplayStyle(nextStyle);
@@ -806,6 +840,8 @@ export function PlayAlongPage({
     await persistAndShowReport(song, false);
   };
 
+  const scoreHealth = useMemo(() => (song ? evaluateScoreHealth(song) : null), [song]);
+
   if (!song) {
     return (
       <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-800 bg-slate-900/50 p-12 text-center">
@@ -849,6 +885,57 @@ export function PlayAlongPage({
       : undefined;
 
   const nextChordHint = getNextChordHint(song, audio.state.activeChordEventId);
+  const isBuiltinSong = song.meta.source === 'builtin';
+
+  const handleToggleEditMode = () => {
+    if (editMode) {
+      setEditMode(false);
+      setEditSelection(null);
+      setShowReadOnlyCloneBanner(false);
+      return;
+    }
+    audio.pause();
+    if (isBuiltinSong) {
+      setShowReadOnlyCloneBanner(true);
+      return;
+    }
+    setShowReadOnlyCloneBanner(false);
+    setEditMode(true);
+  };
+
+  const saveEditedScore = async (nextSong: UkuSong, editAfterSave = false) => {
+    const request = { song: nextSong, editAfterSave };
+    latestScoreSaveRef.current = request;
+    setScoreSaveFailure((failure) => failure && { ...failure, saving: true });
+    try {
+      await onSongUpdated?.(nextSong);
+    } catch {
+      if (latestScoreSaveRef.current === request) {
+        setScoreSaveFailure({ request, saving: false });
+      }
+      return;
+    }
+    if (latestScoreSaveRef.current === request) {
+      setScoreSaveFailure(null);
+      if (editAfterSave) setEditMode(true);
+    }
+  };
+
+  const handleCloneAndEdit = () => {
+    const cloned = cloneSongAsEditableCopy(song);
+    setShowReadOnlyCloneBanner(false);
+    void saveEditedScore(cloned, true);
+  };
+
+  const handleApplyEditedSong = (
+    nextSong: UkuSong,
+    nextSelection?: ScoreEditSelection | null
+  ) => {
+    if (nextSelection !== undefined) {
+      setEditSelection(nextSelection);
+    }
+    void saveEditedScore(nextSong);
+  };
 
   // Active-beat karaoke indicator data
   const nowSec = audio.state.currentTimeSec;
@@ -896,6 +983,7 @@ export function PlayAlongPage({
             <span className="rounded-md bg-slate-800 px-2 py-0.5 font-mono text-xs text-amber-300">
               {song.meta.key} 调 · {song.meta.bpm} BPM
             </span>
+            {scoreHealth && <ScoreHealthBadge report={scoreHealth} />}
           </div>
           <p className="text-xs text-slate-400">{song.meta.artist}</p>
         </div>
@@ -990,6 +1078,20 @@ export function PlayAlongPage({
 
           <button
             type="button"
+            aria-pressed={editMode}
+            onClick={handleToggleEditMode}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition ${
+              editMode
+                ? 'border-amber-400 bg-amber-500 text-slate-950'
+                : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+            }`}
+          >
+            <Pencil className="h-3.5 w-3.5" />
+            {editMode ? '退出微调' : '点音微调'}
+          </button>
+
+          <button
+            type="button"
             aria-pressed={isFullscreen}
             onClick={handleToggleFullscreen}
             className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition ${
@@ -1012,6 +1114,54 @@ export function PlayAlongPage({
           </button>
         </div>
       </div>
+
+      {scoreSaveFailure && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/45 bg-rose-500/15 px-4 py-3 text-sm text-rose-100"
+        >
+          <span>{scoreSaveFailure.saving ? '正在保存曲谱…' : '曲谱保存失败，请重试。'}</span>
+          <button
+            type="button"
+            disabled={scoreSaveFailure.saving}
+            onClick={() => {
+              const { request } = scoreSaveFailure;
+              void saveEditedScore(request.song, request.editAfterSave);
+            }}
+            className="rounded-lg bg-rose-500 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-400 disabled:opacity-50"
+          >
+            重试保存
+          </button>
+        </div>
+      )}
+
+      {/* H4 Read-only Builtin Song Clone Prompt */}
+      {showReadOnlyCloneBanner && isBuiltinSong && (
+        <div
+          data-testid="readonly-clone-banner"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/45 bg-amber-500/15 px-4 py-3 text-xs text-amber-100"
+        >
+          <span>
+            内置曲目为只读模板（不会篡改原曲），可一键克隆为自建副本后自由点音微调。
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleCloneAndEdit()}
+              className="rounded-lg bg-amber-500 px-3 py-1.5 font-bold text-slate-950 hover:bg-amber-400"
+            >
+              克隆为自建副本并微调
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowReadOnlyCloneBanner(false)}
+              className="rounded-lg bg-slate-900/80 px-2.5 py-1.5 font-semibold text-slate-300 hover:bg-slate-900"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Active Reinforcement Mode Banner */}
       {activeReinforce && (
@@ -1255,6 +1405,18 @@ export function PlayAlongPage({
           showTabChords={tabPrefs.showChordDiagrams}
           showNumberedNotation={tabPrefs.showNumberedNotation}
           onSeek={audio.seek}
+          editMode={editMode}
+          selectedEventId={editSelection?.eventId ?? null}
+          onSelectTabNote={(hit) =>
+            setEditSelection({
+              kind: 'tab',
+              eventId: hit.event.id,
+              noteIndex: hit.noteIndex,
+            })
+          }
+          onSelectChordEvent={(ev) =>
+            setEditSelection({ kind: 'chord', eventId: ev.id })
+          }
           className={
             displayStyle === 'tab'
               ? `h-72 w-full rounded-2xl border sm:h-80 md:h-[360px] ${
@@ -1328,6 +1490,26 @@ export function PlayAlongPage({
           </div>
         )}
       </div>
+
+      {/* H4 Lightweight Tap-to-Edit Drawer */}
+      {editMode && editSelection && (
+        <ScoreEditDrawer
+          song={song}
+          selection={editSelection}
+          onApplySong={handleApplyEditedSong}
+          onPreviewNote={audio.playNotePreview}
+          onPreviewChord={audio.playChordPreview}
+          onClose={() => setEditSelection(null)}
+        />
+      )}
+      {editMode && !editSelection && (
+        <div
+          data-testid="edit-mode-hint"
+          className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2 text-xs text-amber-200"
+        >
+          微调模式已开启：点击上方谱面中的任意音符或和弦即可改弦、改品、微移拍位或替换和弦。
+        </div>
+      )}
 
       {/* Collapsible Fingering Hint Strip (Current + Next Action) */}
       {displayStyle === 'tab' && tabPrefs.showFingeringHints && (
